@@ -321,8 +321,8 @@ def start_tunnel() -> tuple[subprocess.Popen | None, str | None, bool]:
     return proc, url, registered
 
 
-def dns_ready_via_doh(host: str) -> bool:
-    """Checks Cloudflare 1.1.1.1 DoH so we don't poison Colab's local DNS cache with NXDOMAIN."""
+def resolve_ip_via_doh(host: str) -> str | None:
+    """Resolves A record via Cloudflare 1.1.1.1 DoH (bypasses Colab's container DNS which fails on *.trycloudflare.com)."""
     try:
         r = requests.get(
             "https://1.1.1.1/dns-query",
@@ -331,38 +331,78 @@ def dns_ready_via_doh(host: str) -> bool:
             timeout=5,
         )
         data = r.json()
-        return data.get("Status") == 0 and bool(data.get("Answer"))
+        if data.get("Status") == 0:
+            for ans in data.get("Answer") or []:
+                if ans.get("type") == 1 and ans.get("data"):
+                    return str(ans["data"])
     except Exception:
-        return True  # Proceed if DoH blocked
+        pass
+    return None
 
 
-def verify_public_health(public_url: str) -> tuple[bool, str]:
-    """Waits for Cloudflare DoH propagation, then verifies end-to-end /api/health."""
+def probe_public_health_json(public_url: str, resolved_ip: str | None = None, timeout: int = 8) -> tuple[dict | None, str]:
+    """Probes public_url/api/health using curl --resolve when an IP is known (bypasses Colab DNS bug while keeping full TLS + SNI verification)."""
     host = urlparse(public_url).hostname or ""
+    target = f"{public_url.rstrip('/')}/api/health"
+    ip = resolved_ip or (resolve_ip_via_doh(host) if host.endswith(".trycloudflare.com") else None)
+
+    if ip and host:
+        try:
+            res = subprocess.run(
+                [
+                    "curl",
+                    "-sS",
+                    "--max-time",
+                    str(timeout),
+                    "--resolve",
+                    f"{host}:443:{ip}",
+                    target,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout + 3,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return json.loads(res.stdout), "ok"
+            err = (res.stderr or res.stdout or f"curl exit {res.returncode}").strip()[:200]
+            return None, err
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+
+    try:
+        r = requests.get(target, timeout=timeout)
+        if r.status_code == 200:
+            return r.json(), "ok"
+        return None, f"HTTP {r.status_code}: {r.text[:160]}"
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def verify_public_health(public_url: str) -> tuple[bool, str, str | None]:
+    """Waits for Cloudflare DoH DNS propagation, then strictly verifies end-to-end TLS /api/health."""
+    host = urlparse(public_url).hostname or ""
+    resolved_ip: str | None = None
     if host:
         for _ in range(15):
-            if dns_ready_via_doh(host):
+            resolved_ip = resolve_ip_via_doh(host)
+            if resolved_ip:
+                log(f"DNS propagated via 1.1.1.1 ({host} -> {resolved_ip})")
                 break
             time.sleep(2)
-    # Small cushion for Colab's own resolver after 1.1.1.1 sees the record
-    time.sleep(4)
+    time.sleep(2)
 
     last_err = "unknown error"
     for attempt in range(1, 9):
-        try:
-            r = requests.get(f"{public_url}/api/health", timeout=8)
-            if r.status_code == 200:
-                h = r.json()
-                if h.get("ok") and h.get("model_ready"):
-                    return True, "ok"
-                last_err = f"health not ready: {h}"
-            else:
-                last_err = f"HTTP {r.status_code}: {r.text[:160]}"
-        except Exception as exc:
-            last_err = f"{type(exc).__name__}: {exc}"
+        h, err = probe_public_health_json(public_url, resolved_ip=resolved_ip, timeout=8)
+        if h is not None:
+            if h.get("ok") and h.get("model_ready"):
+                return True, "ok", resolved_ip
+            last_err = f"health not ready: {h}"
+        else:
+            last_err = err
         log(f"Public health check {attempt}/8 pending ({last_err})")
-        time.sleep(5)
-    return False, last_err
+        time.sleep(4)
+    return False, last_err, resolved_ip
 
 
 def main() -> None:
@@ -378,6 +418,7 @@ def main() -> None:
 
     tunnel_proc: subprocess.Popen | None = None
     active_url: str | None = None
+    active_ip: str | None = None
     consecutive_failures = 0
     backoff_sec = 20
 
@@ -395,11 +436,8 @@ def main() -> None:
             proc_dead = tunnel_proc is None or tunnel_proc.poll() is not None
             health_ok = False
             if active_url and not proc_dead:
-                try:
-                    h = requests.get(f"{active_url}/api/health", timeout=10).json()
-                    health_ok = bool(h.get("ok") and h.get("model_ready"))
-                except Exception:
-                    health_ok = False
+                h, _ = probe_public_health_json(active_url, resolved_ip=active_ip, timeout=10)
+                health_ok = bool(h and h.get("ok") and h.get("model_ready"))
 
             if proc_dead or not active_url:
                 need_new_tunnel = True
@@ -416,9 +454,10 @@ def main() -> None:
                 tunnel_proc, new_url, registered = start_tunnel()
                 if new_url and registered:
                     log("Cloudflare edge registered — verifying end-to-end /api/health...")
-                    ok, reason = verify_public_health(new_url)
+                    ok, reason, ip = verify_public_health(new_url)
                     if ok:
                         active_url = new_url
+                        active_ip = ip
                         consecutive_failures = 0
                         backoff_sec = 20
                         publish_endpoint_to_github(active_url)
@@ -426,12 +465,14 @@ def main() -> None:
                     else:
                         log(f"Tunnel verification failed ({reason}); retrying after {backoff_sec}s...")
                         active_url = None
+                        active_ip = None
                         time.sleep(backoff_sec)
                         backoff_sec = min(90, backoff_sec + 15)
                         continue
                 else:
                     log(f"Tunnel failed to register; backing off {backoff_sec}s before retry...")
                     active_url = None
+                    active_ip = None
                     time.sleep(backoff_sec)
                     backoff_sec = min(120, backoff_sec + 20)
                     continue
