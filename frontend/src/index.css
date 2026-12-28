@@ -756,10 +756,25 @@ body,
 
 .assistant-avatar {
   height: 28px;
+  width: 28px;
   display: flex;
   align-items: center;
+  justify-content: center;
   padding-top: 0;
   flex-shrink: 0;
+}
+
+.orb-static {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: block;
+  background:
+    radial-gradient(circle at 34% 28%, rgba(210, 238, 255, 0.96) 0%, rgba(126, 201, 255, 0.85) 26%, rgba(40, 82, 245, 0.95) 62%, rgba(16, 27, 94, 1) 100%);
+  box-shadow:
+    inset -3px -4px 7px rgba(8, 12, 42, 0.65),
+    inset 2px 2px 5px rgba(200, 235, 255, 0.5),
+    0 0 10px rgba(40, 82, 245, 0.35);
 }
 
 .assistant-body {

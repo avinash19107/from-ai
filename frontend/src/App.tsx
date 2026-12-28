@@ -281,6 +281,11 @@ export default function App() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const pinnedToBottomRef = useRef<boolean>(true);
+  const convCacheRef = useRef<Map<string, ConversationDetail>>(new Map());
+  const prefetchingIdsRef = useRef<Set<string>>(new Set());
+  const selectReqIdRef = useRef<number>(0);
+  const lastConvIdRef = useRef<string | null>(null);
+  const [switchingConvId, setSwitchingConvId] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -340,7 +345,9 @@ export default function App() {
       if (convRes.conversations.length > 0) {
         setActiveConv(curr => {
           if (curr) return curr;
-          api.getConversation(convRes.conversations[0].id).then(detail => {
+          const firstId = convRes.conversations[0].id;
+          api.getConversation(firstId).then(detail => {
+            convCacheRef.current.set(firstId, detail.conversation);
             setActiveConv(latest => latest || detail.conversation);
           }).catch(() => {});
           return curr;
@@ -519,12 +526,29 @@ export default function App() {
     };
   }, [cloudConfig, verifyAndSyncEndpoint]);
 
-  // Smart auto-scroll when streaming
+  // Keep in-memory conversation cache fresh so switching back to any chat is instant (0ms)
   useEffect(() => {
-    if (pinnedToBottomRef.current) {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (activeConv && !busy) {
+      convCacheRef.current.set(activeConv.id, activeConv);
     }
-  }, [activeConv?.messages]);
+  }, [activeConv, busy]);
+
+  // Snap instantly on conversation switch; smooth-scroll only while streaming new tokens
+  useEffect(() => {
+    const convId = activeConv?.id ?? null;
+    const switched = convId !== lastConvIdRef.current;
+    lastConvIdRef.current = convId;
+    if (switched) {
+      const el = scrollAreaRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+      return;
+    }
+    if (pinnedToBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: busy ? 'auto' : 'smooth', block: 'end' });
+    }
+  }, [activeConv?.id, activeConv?.messages, busy]);
 
   const handleScroll = () => {
     const el = scrollAreaRef.current;
@@ -533,12 +557,56 @@ export default function App() {
     pinnedToBottomRef.current = distance < 120;
   };
 
+  const prefetchConversation = useCallback((id: string) => {
+    if (convCacheRef.current.has(id) || prefetchingIdsRef.current.has(id)) return;
+    prefetchingIdsRef.current.add(id);
+    api
+      .getConversation(id)
+      .then(detail => {
+        convCacheRef.current.set(id, detail.conversation);
+      })
+      .catch(() => {})
+      .finally(() => {
+        prefetchingIdsRef.current.delete(id);
+      });
+  }, []);
+
   const selectConversation = async (id: string) => {
-    if (busy) return;
-    const detail = await api.getConversation(id);
-    setActiveConv(detail.conversation);
-    setSelectedModel(detail.conversation.model || settings.default_model);
+    if (busy || activeConv?.id === id) return;
+    const reqId = ++selectReqIdRef.current;
     pinnedToBottomRef.current = true;
+
+    const cached = convCacheRef.current.get(id);
+    if (cached) {
+      setActiveConv(cached);
+      setSelectedModel(cached.model || settings.default_model);
+      setSwitchingConvId(null);
+      // Silently revalidate in background so edits/updates stay fresh
+      api
+        .getConversation(id)
+        .then(detail => {
+          convCacheRef.current.set(id, detail.conversation);
+          if (selectReqIdRef.current === reqId) {
+            setActiveConv(curr => (curr?.id === id ? detail.conversation : curr));
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    setSwitchingConvId(id);
+    try {
+      const detail = await api.getConversation(id);
+      convCacheRef.current.set(id, detail.conversation);
+      if (selectReqIdRef.current === reqId) {
+        setActiveConv(detail.conversation);
+        setSelectedModel(detail.conversation.model || settings.default_model);
+      }
+    } finally {
+      if (selectReqIdRef.current === reqId) {
+        setSwitchingConvId(null);
+      }
+    }
   };
 
   const createNewChat = async (presetId = 'cybersec-coder') => {
@@ -556,6 +624,7 @@ export default function App() {
   const handleDeleteActive = async () => {
     if (!activeConv || busy) return;
     const deletedId = activeConv.id;
+    convCacheRef.current.delete(deletedId);
     await api.deleteConversation(deletedId);
     const remaining = await loadConversations();
     if (remaining.length > 0) {
@@ -1274,12 +1343,14 @@ export default function App() {
             <div className="conv-empty">No conversations yet</div>
           ) : (
             filteredConversations.map(conv => {
-              const isSelected = activeConv?.id === conv.id;
+              const isSelected = (switchingConvId || activeConv?.id) === conv.id;
               const isEditing = editingTitleId === conv.id;
               return (
                 <div
                   key={conv.id}
                   className={`conv-item${isSelected ? ' conv-item--active' : ''}`}
+                  onMouseEnter={() => prefetchConversation(conv.id)}
+                  onFocus={() => prefetchConversation(conv.id)}
                   onClick={() => !isEditing && selectConversation(conv.id)}
                 >
                   {isEditing ? (
@@ -1503,23 +1574,33 @@ export default function App() {
                         ) : null}
                         {msg.content ? (
                           <div className="user-bubble">
-                            <Suspense fallback={<div className="md-body">{msg.content}</div>}>
-                              <MarkdownView content={msg.content} />
-                            </Suspense>
+                            {/[`*_#[\]>|]/.test(msg.content) ? (
+                              <Suspense fallback={<div className="md-body">{msg.content}</div>}>
+                                <MarkdownView content={msg.content} />
+                              </Suspense>
+                            ) : (
+                              <div className="md-body" style={{ whiteSpace: 'pre-wrap' }}>
+                                {msg.content}
+                              </div>
+                            )}
                           </div>
                         ) : null}
                       </div>
                     ) : (
                       <div className="assistant-turn">
                         <div className="assistant-avatar">
-                          <SignalOrb
-                            state={msg.streaming ? (msg.content ? 'speaking' : 'thinking') : 'idle'}
-                            size={28}
-                            color="#2852f5"
-                            highlight="#7ec9ff"
-                            paused={!msg.streaming}
-                            followPointer={false}
-                          />
+                          {msg.streaming ? (
+                            <SignalOrb
+                              state={msg.content ? 'speaking' : 'thinking'}
+                              size={28}
+                              color="#2852f5"
+                              highlight="#7ec9ff"
+                              paused={false}
+                              followPointer={false}
+                            />
+                          ) : (
+                            <span className="orb-static" aria-hidden="true" />
+                          )}
                         </div>
 
                         <div className="assistant-body">
@@ -1851,6 +1932,7 @@ export default function App() {
               showToast('Settings saved');
             }}
             onClearedAll={() => {
+              convCacheRef.current.clear();
               setConversations([]);
               setActiveConv(null);
               showToast('All chat history cleared');

@@ -158,7 +158,7 @@ const CodeBlock = React.memo(function CodeBlock({
 });
 
 const REMARK_PLUGINS = [remarkGfm];
-const REHYPE_PLUGINS = [[rehypeHighlight, { detect: true, ignoreMissing: true }] as const];
+const REHYPE_PLUGINS = [[rehypeHighlight, { detect: false, ignoreMissing: true }] as const];
 const MARKDOWN_COMPONENTS: React.ComponentProps<typeof ReactMarkdown>['components'] = {
   pre({ children }) {
     return <>{children}</>;
