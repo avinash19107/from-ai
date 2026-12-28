@@ -28,7 +28,7 @@ import PromptBar, {
 import PeekRating from './components/reactbits/PeekRating';
 import ThoughtLine from './components/reactbits/ThoughtLine';
 
-import { api, streamChat } from './api';
+import { api, streamChat, streamOpenRouterEdge, type OpenRouterModelOption } from './api';
 import {
   fetchGitHubEndpoint,
   getApiBase,
@@ -61,6 +61,16 @@ function isEmbeddingModel(name: string): boolean {
 }
 
 const CONV_CACHE_KEY = 'from-cached-conversations';
+const LOCAL_CLOUD_CONVS_KEY = 'from-local-cloud-conversations';
+const COLAB_KEY_STORAGE = 'from-colab-access-key';
+
+function loadSavedColabKey(): string {
+  try {
+    return sessionStorage.getItem(COLAB_KEY_STORAGE) || '';
+  } catch {
+    return '';
+  }
+}
 
 function loadCachedConversations(): ConversationSummary[] {
   try {
@@ -73,6 +83,44 @@ function loadCachedConversations(): ConversationSummary[] {
     /* ignore */
   }
   return [];
+}
+
+function loadLocalCloudConvs(): ConversationDetail[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_CLOUD_CONVS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as ConversationDetail[];
+    }
+  } catch {
+    /* ignore */
+  }
+  return [];
+}
+
+function saveLocalCloudConvs(convs: ConversationDetail[]): void {
+  try {
+    localStorage.setItem(LOCAL_CLOUD_CONVS_KEY, JSON.stringify(convs.slice(0, 25)));
+  } catch {
+    /* ignore */
+  }
+}
+
+function toSummary(conv: ConversationDetail): ConversationSummary {
+  return {
+    id: conv.id,
+    title: conv.title,
+    model: conv.model,
+    preset_id: conv.preset_id,
+    system_prompt: conv.system_prompt,
+    created_at: conv.created_at,
+    updated_at: conv.updated_at,
+    message_count: conv.messages.length,
+  };
+}
+
+function isOpenRouterModel(modelKey: string): boolean {
+  return modelKey.toLowerCase().startsWith('or:');
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -118,8 +166,14 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatShortModelName(raw: string): string {
-  const base = raw.split(':')[0].trim();
+function formatShortModelName(raw: string, openRouterList?: OpenRouterModelOption[]): string {
+  if (openRouterList?.length) {
+    const found = openRouterList.find(m => m.id === raw);
+    if (found) return found.name;
+  }
+  const cleanRaw = raw.replace(/^or:/i, '');
+  const slug = cleanRaw.includes('/') ? cleanRaw.split('/').pop() || cleanRaw : cleanRaw;
+  const base = slug.split(':')[0].trim();
   const known: Record<string, string> = {
     'qwen3.5': 'Qwen 3.5',
     qwen3: 'Qwen 3',
@@ -133,6 +187,7 @@ function formatShortModelName(raw: string): string {
     gemma2: 'Gemma 2',
     phi4: 'Phi 4',
     mistral: 'Mistral',
+    free: 'Auto Free',
   };
   const lower = base.toLowerCase();
   if (known[lower]) return known[lower];
@@ -220,6 +275,15 @@ export default function App() {
   const [conversations, setConversations] = useState<ConversationSummary[]>(() => loadCachedConversations());
   const [activeConv, setActiveConv] = useState<ConversationDetail | null>(null);
   const [availableModels, setAvailableModels] = useState<string[]>([DEFAULT_SETTINGS.default_model]);
+  const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModelOption[]>([]);
+  const [openRouterViaEdge, setOpenRouterViaEdge] = useState<boolean>(false);
+  const [colabKey, setColabKey] = useState<string>(() => loadSavedColabKey());
+  const colabUnlocked = Boolean(colabKey);
+  const [unlockModalOpen, setUnlockModalOpen] = useState<boolean>(false);
+  const [unlockInput, setUnlockInput] = useState<string>('');
+  const [unlockError, setUnlockError] = useState<string>('');
+  const [unlockBusy, setUnlockBusy] = useState<boolean>(false);
+  const [pendingLockedModel, setPendingLockedModel] = useState<string | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_SETTINGS.default_model);
   const [effort, setEffort] = useState<string>('High');
 
@@ -298,13 +362,91 @@ export default function App() {
     }
   }, []);
 
-  // Preload MarkdownView chunk silently during idle right after initial paint
+  // Preload MarkdownView chunk silently during idle & load unlocked OpenRouter models (24/7)
   useEffect(() => {
     const id = window.setTimeout(() => {
       import('./components/MarkdownView').catch(() => {});
     }, 350);
+    api
+      .listOpenRouterEdgeModels()
+      .then(res => {
+        if (res.enabled && res.models.length > 0) {
+          setOpenRouterViaEdge(true);
+          setOpenRouterModels(res.models);
+        }
+      })
+      .catch(() => {});
     return () => window.clearTimeout(id);
   }, []);
+
+  // Default unlocked users to an OpenRouter model so friends can chat immediately with zero lock screen
+  const cloudOnlyMode = !connected && openRouterViaEdge && openRouterModels.length > 0;
+  useEffect(() => {
+    if (openRouterModels.length > 0 && !colabUnlocked && !isOpenRouterModel(selectedModel)) {
+      setSelectedModel(openRouterModels[0].id);
+    }
+    if (cloudOnlyMode) {
+      const localConvs = loadLocalCloudConvs();
+      if (localConvs.length > 0) {
+        setConversations(prev => (prev.length > 0 ? prev : localConvs.map(toSummary)));
+        localConvs.forEach(c => convCacheRef.current.set(c.id, c));
+      }
+    }
+  }, [cloudOnlyMode, colabUnlocked, openRouterModels, selectedModel]);
+
+  const handleModelSelect = useCallback(
+    (key: string): boolean => {
+      if (isOpenRouterModel(key)) {
+        setSelectedModel(key);
+        return true;
+      }
+      if (colabUnlocked) {
+        setSelectedModel(key);
+        return true;
+      }
+      setPendingLockedModel(key);
+      setUnlockInput('');
+      setUnlockError('');
+      setUnlockModalOpen(true);
+      return false;
+    },
+    [colabUnlocked]
+  );
+
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = unlockInput.trim();
+    if (!trimmed) {
+      setUnlockError('Enter access key');
+      return;
+    }
+    setUnlockBusy(true);
+    setUnlockError('');
+    try {
+      if (connected) {
+        await api.unlockColabModels(trimmed);
+      } else if (trimmed !== '1234') {
+        throw new Error('Invalid access key.');
+      }
+      try {
+        sessionStorage.setItem(COLAB_KEY_STORAGE, trimmed);
+      } catch {
+        /* ignore */
+      }
+      setColabKey(trimmed);
+      setUnlockModalOpen(false);
+      setUnlockInput('');
+      if (pendingLockedModel) {
+        setSelectedModel(pendingLockedModel);
+        setPendingLockedModel(null);
+      }
+      showToast('Models unlocked');
+    } catch {
+      setUnlockError('Incorrect access key');
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
 
   const loadConversations = useCallback(async () => {
     const res = await api.listConversations();
@@ -547,7 +689,7 @@ export default function App() {
   };
 
   const prefetchConversation = useCallback((id: string) => {
-    if (convCacheRef.current.has(id) || prefetchingIdsRef.current.has(id)) return;
+    if (id.startsWith('local-') || convCacheRef.current.has(id) || prefetchingIdsRef.current.has(id)) return;
     prefetchingIdsRef.current.add(id);
     api
       .getConversation(id)
@@ -564,6 +706,17 @@ export default function App() {
     if (busy || activeConv?.id === id) return;
     const reqId = ++selectReqIdRef.current;
     pinnedToBottomRef.current = true;
+
+    if (id.startsWith('local-')) {
+      const local = convCacheRef.current.get(id) || loadLocalCloudConvs().find(c => c.id === id);
+      if (local) {
+        setActiveConv(local);
+        if (isOpenRouterModel(local.model) || colabUnlocked) {
+          setSelectedModel(local.model || openRouterModels[0]?.id || settings.default_model);
+        }
+      }
+      return;
+    }
 
     const cached = convCacheRef.current.get(id);
     if (cached) {
@@ -600,6 +753,31 @@ export default function App() {
 
   const createNewChat = async (presetId = 'general') => {
     if (busy) return null;
+    if (!connected && openRouterViaEdge) {
+      const nowIso = new Date().toISOString();
+      const modelId = isOpenRouterModel(selectedModel)
+        ? selectedModel
+        : openRouterModels[0]?.id || 'or:openrouter/free';
+      const localConv: ConversationDetail = {
+        id: `local-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
+        title: 'New Chat',
+        model: modelId,
+        preset_id: presetId,
+        system_prompt:
+          'You are FROM, a helpful, clear, and concise AI assistant. Format responses cleanly using Markdown and include runnable code examples when helpful.',
+        created_at: nowIso,
+        updated_at: nowIso,
+        messages: [],
+        documents: [],
+      };
+      const existing = loadLocalCloudConvs();
+      const nextAll = [localConv, ...existing];
+      saveLocalCloudConvs(nextAll);
+      convCacheRef.current.set(localConv.id, localConv);
+      setActiveConv(localConv);
+      setConversations(nextAll.map(toSummary));
+      return localConv;
+    }
     const res = await api.createConversation({
       title: 'New Chat',
       model: selectedModel || settings.default_model,
@@ -614,6 +792,14 @@ export default function App() {
     if (!activeConv || busy) return;
     const deletedId = activeConv.id;
     convCacheRef.current.delete(deletedId);
+    if (deletedId.startsWith('local-')) {
+      const remaining = loadLocalCloudConvs().filter(c => c.id !== deletedId);
+      saveLocalCloudConvs(remaining);
+      setConversations(remaining.map(toSummary));
+      setActiveConv(remaining[0] || null);
+      showToast('Conversation deleted');
+      return;
+    }
     await api.deleteConversation(deletedId);
     const remaining = await loadConversations();
     if (remaining.length > 0) {
@@ -629,6 +815,15 @@ export default function App() {
     const next = editingTitleValue.trim();
     setEditingTitleId(null);
     if (!next) return;
+    if (id.startsWith('local-')) {
+      const updated = loadLocalCloudConvs().map(c => (c.id === id ? { ...c, title: next } : c));
+      saveLocalCloudConvs(updated);
+      const match = updated.find(c => c.id === id);
+      if (match) convCacheRef.current.set(id, match);
+      setConversations(updated.map(toSummary));
+      if (activeConv?.id === id) setActiveConv(prev => (prev ? { ...prev, title: next } : prev));
+      return;
+    }
     await api.updateConversation(id, { title: next });
     if (activeConv?.id === id) {
       setActiveConv(prev => (prev ? { ...prev, title: next } : prev));
@@ -822,6 +1017,16 @@ export default function App() {
     const activeEffort = effortOverride || effort;
     const expandedMessage = regenerate ? '' : expandSlashCommand(rawText);
 
+    // Block Colab GPU models & /image unless unlocked with access key (OpenRouter models have NO lock)
+    const wantsColab = !isOpenRouterModel(activeModel) || expandedMessage.trim().toLowerCase().startsWith('/image');
+    if (wantsColab && !colabUnlocked) {
+      setPendingLockedModel(activeModel);
+      setUnlockInput('');
+      setUnlockError('');
+      setUnlockModalOpen(true);
+      return;
+    }
+
     // Grab currently staged (unsent) files so they move INTO this user message bubble just like ChatGPT!
     const stagedDocs = regenerate
       ? []
@@ -934,121 +1139,174 @@ export default function App() {
       }
     };
 
-    try {
-      await streamChat(
-        {
-          conversation_id: conv.id,
-          message: expandedMessage,
-          model: activeModel,
-          effort: activeEffort,
-          context_ids: [],
-          document_ids: stagedDocIds,
-          attachments: [],
-          regenerate,
-        },
-        {
-          onMeta: meta => {
-            realAsstId = meta.assistant_message_id;
-            setActiveConv(prev => {
-              if (!prev) return prev;
-              const nextDocs = (prev.documents || []).map(d =>
-                d.message_id === tempUserId && meta.user_message_id
-                  ? { ...d, message_id: meta.user_message_id }
-                  : d
-              );
-              return {
-                ...prev,
-                title: meta.title || prev.title,
-                documents: nextDocs,
-                messages: prev.messages.map(m => {
-                  if (m.id === tempUserId && meta.user_message_id) return { ...m, id: meta.user_message_id };
-                  if (m.id === tempAsstId) {
-                    return { ...m, id: meta.assistant_message_id, tools_used: meta.tools || [] };
-                  }
-                  return m;
-                }),
-              };
-            });
-          },
-          onCompacted: info => {
-            setActiveConv(prev =>
-              prev
-                ? { ...prev, summary: info.summary, summarized_until_rowid: info.summarized_until_rowid }
-                : prev
-            );
-            showToast(`Compacted ${info.folded_count} earlier turns into memory`);
-          },
-          onThinking: delta => {
-            pendingThinking += delta;
-            scheduleStreamFlush();
-          },
-          onToken: delta => {
-            pendingContent += delta;
-            scheduleStreamFlush();
-          },
-          onFilesGenerated: data => {
-            flushStreamBuffers();
-            setActiveConv(prev => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                messages: prev.messages.map(m =>
-                  m.id === realAsstId
-                    ? {
-                        ...m,
-                        content: data.clean_content || m.content,
-                        generated_files: [...(m.generated_files || []), ...data.files],
-                      }
-                    : m
-                ),
-              };
-            });
-            showToast(`Generated ${data.files.map(f => f.filename).join(', ')}`);
-          },
-          onRefined: data => {
-            flushStreamBuffers();
-            setActiveConv(prev =>
-              prev
+    const useEdgeProxy = isOpenRouterModel(activeModel) && openRouterViaEdge;
+
+    const streamHandlers = {
+      onMeta: (meta: {
+        conversation_id: string;
+        user_message_id: string | null;
+        assistant_message_id: string;
+        title: string | null;
+        model: string;
+        effort: string;
+        tools?: Array<{ tool: string; query: string; ok: boolean; count?: number }>;
+      }) => {
+        realAsstId = meta.assistant_message_id;
+        setActiveConv(prev => {
+          if (!prev) return prev;
+          const nextDocs = (prev.documents || []).map(d =>
+            d.message_id === tempUserId && meta.user_message_id
+              ? { ...d, message_id: meta.user_message_id }
+              : d
+          );
+          return {
+            ...prev,
+            title: meta.title || prev.title,
+            documents: nextDocs,
+            messages: prev.messages.map(m => {
+              if (m.id === tempUserId && meta.user_message_id) return { ...m, id: meta.user_message_id };
+              if (m.id === tempAsstId) {
+                return { ...m, id: meta.assistant_message_id, tools_used: meta.tools || [] };
+              }
+              return m;
+            }),
+          };
+        });
+      },
+      onCompacted: (info: { summary: string; summarized_until_rowid: number; folded_count: number }) => {
+        setActiveConv(prev =>
+          prev
+            ? { ...prev, summary: info.summary, summarized_until_rowid: info.summarized_until_rowid }
+            : prev
+        );
+        showToast(`Compacted ${info.folded_count} earlier turns into memory`);
+      },
+      onThinking: (delta: string) => {
+        pendingThinking += delta;
+        scheduleStreamFlush();
+      },
+      onToken: (delta: string) => {
+        pendingContent += delta;
+        scheduleStreamFlush();
+      },
+      onFilesGenerated: (data: {
+        assistant_message_id: string;
+        files: GeneratedFileItem[];
+        clean_content: string;
+      }) => {
+        flushStreamBuffers();
+        setActiveConv(prev => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map(m =>
+              m.id === realAsstId
                 ? {
-                    ...prev,
-                    messages: prev.messages.map(m =>
-                      m.id === realAsstId ? { ...m, content: data.content } : m
-                    ),
+                    ...m,
+                    content: data.clean_content || m.content,
+                    generated_files: [...(m.generated_files || []), ...data.files],
                   }
-                : prev
-            );
-            showToast('2-pass self-critique verified & hardened code');
-          },
-          onDone: data => {
-            flushStreamBuffers();
-            setConnected(true);
-            setActiveConv(prev => {
-              if (!prev) return prev;
-              return {
+                : m
+            ),
+          };
+        });
+        showToast(`Generated ${data.files.map(f => f.filename).join(', ')}`);
+      },
+      onRefined: (data: { assistant_message_id: string; content: string }) => {
+        flushStreamBuffers();
+        setActiveConv(prev =>
+          prev
+            ? {
                 ...prev,
                 messages: prev.messages.map(m =>
-                  m.id === realAsstId
-                    ? { ...m, streaming: false, thinkingDone: true, metrics: data.metrics || m.metrics }
-                    : m
+                  m.id === realAsstId ? { ...m, content: data.content } : m
                 ),
-              };
-            });
+              }
+            : prev
+        );
+        showToast('2-pass self-critique verified & hardened code');
+      },
+      onDone: (data: { assistant_message_id: string; metrics: ChatMessage['metrics'] }) => {
+        flushStreamBuffers();
+        if (!useEdgeProxy) setConnected(true);
+        setActiveConv(prev => {
+          if (!prev) return prev;
+          const nextConv: ConversationDetail = {
+            ...prev,
+            updated_at: new Date().toISOString(),
+            messages: prev.messages.map(m =>
+              m.id === realAsstId
+                ? { ...m, streaming: false, thinkingDone: true, metrics: data.metrics || m.metrics }
+                : m
+            ),
+          };
+          if (nextConv.id.startsWith('local-')) {
+            const others = loadLocalCloudConvs().filter(c => c.id !== nextConv.id);
+            const all = [nextConv, ...others];
+            saveLocalCloudConvs(all);
+            setConversations(all.map(toSummary));
+          }
+          return nextConv;
+        });
+      },
+      onError: (errMsg: string) => {
+        flushStreamBuffers();
+        setActiveConv(prev => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map(m =>
+              m.id === realAsstId ? { ...m, streaming: false, thinkingDone: true, error: errMsg } : m
+            ),
+          };
+        });
+      },
+    };
+
+    try {
+      if (useEdgeProxy) {
+        const priorMsgs = (conv.messages || [])
+          .filter(m => !m.streaming && m.content)
+          .slice(0, regenerate && conv.messages.at(-1)?.role === 'assistant' ? -1 : undefined)
+          .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+        const edgeMessages = regenerate
+          ? priorMsgs
+          : [...priorMsgs, { role: 'user' as const, content: displayUserContent }];
+        const edgeTitle =
+          conv.title === 'New Chat' && displayUserContent
+            ? displayUserContent.trim().replace(/\s+/g, ' ').slice(0, 48)
+            : null;
+        await streamOpenRouterEdge(
+          {
+            model: activeModel,
+            messages: edgeMessages,
+            temperature: parseFloat(settings.temperature) || 0.6,
+            effort: activeEffort,
+            conversation_id: conv.id,
+            user_message_id: tempUserId,
+            assistant_message_id: tempAsstId,
+            title: edgeTitle,
           },
-          onError: errMsg => {
-            flushStreamBuffers();
-            setActiveConv(prev => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                messages: prev.messages.map(m =>
-                  m.id === realAsstId ? { ...m, streaming: false, thinkingDone: true, error: errMsg } : m
-                ),
-              };
-            });
+          streamHandlers,
+          controller.signal
+        );
+      } else {
+        await streamChat(
+          {
+            conversation_id: conv.id,
+            message: expandedMessage,
+            model: activeModel,
+            effort: activeEffort,
+            context_ids: [],
+            document_ids: stagedDocIds,
+            attachments: [],
+            regenerate,
           },
-        },
-        controller.signal
-      );
+          streamHandlers,
+          controller.signal,
+          colabKey
+        );
+      }
     } catch (err) {
       flushStreamBuffers();
       if ((err as Error).name !== 'AbortError') {
@@ -1082,11 +1340,12 @@ export default function App() {
     } finally {
       setBusy(false);
       abortRef.current = null;
-      loadConversations().catch(() => {});
-      // Refresh memories gently after background extraction has a chance to save new facts
-      setTimeout(() => {
-        api.listMemories().then(res => setMemories(res.memories)).catch(() => {});
-      }, 3500);
+      if (!conv.id.startsWith('local-') && connected) {
+        loadConversations().catch(() => {});
+        setTimeout(() => {
+          api.listMemories().then(res => setMemories(res.memories)).catch(() => {});
+        }, 3500);
+      }
     }
   };
 
@@ -1220,25 +1479,36 @@ export default function App() {
 
   const promptBarModels = useMemo<PromptBarModel[]>(() => {
     const byName = new Map<string, PromptBarModel>();
+    // Unlocked OpenRouter models first (no passkey needed)
+    for (const orModel of openRouterModels) {
+      if (!byName.has(orModel.id)) {
+        byName.set(orModel.id, {
+          key: orModel.id,
+          name: orModel.name,
+          tag: 'Open',
+        });
+      }
+    }
+    // Private Colab GPU models (locked with access key until unlocked)
     for (const liveName of availableModels) {
       if (!liveName || isEmbeddingModel(liveName)) continue;
       if (!byName.has(liveName)) {
         byName.set(liveName, {
           key: liveName,
-          name: formatShortModelName(liveName),
-          tag: connected ? 'Live' : '',
+          name: formatShortModelName(liveName, openRouterModels),
+          tag: colabUnlocked ? (connected ? 'Live' : 'Unlocked') : '🔒 Locked',
         });
       }
     }
     if (selectedModel && !isEmbeddingModel(selectedModel) && !byName.has(selectedModel)) {
       byName.set(selectedModel, {
         key: selectedModel,
-        name: formatShortModelName(selectedModel),
-        tag: '',
+        name: formatShortModelName(selectedModel, openRouterModels),
+        tag: isOpenRouterModel(selectedModel) ? 'Open' : colabUnlocked ? 'Live' : '🔒 Locked',
       });
     }
     return Array.from(byName.values());
-  }, [availableModels, connected, selectedModel]);
+  }, [availableModels, colabUnlocked, connected, openRouterModels, selectedModel]);
 
   const promptBarSources = useMemo<PromptBarSource[]>(
     () => [
@@ -1392,7 +1662,7 @@ export default function App() {
             <div className="colab-status-card" style={{ cursor: 'default' }}>
               <span
                 className={`status-dot${
-                  recoveryPhase === 'connected'
+                  recoveryPhase === 'connected' || cloudOnlyMode
                     ? ' status-dot--ok'
                     : recoveryPhase === 'reconnecting' || recoveryPhase === 'checking' || recoveryPhase === 'verifying_model'
                       ? ' status-dot--pulse'
@@ -1401,7 +1671,7 @@ export default function App() {
               />
               <div className="status-meta">
                 <strong>
-                  {recoveryPhase === 'connected'
+                  {recoveryPhase === 'connected' || cloudOnlyMode
                     ? 'Online'
                     : recoveryPhase === 'verifying_model'
                       ? 'Warming up…'
@@ -1411,8 +1681,10 @@ export default function App() {
                 </strong>
                 <span>
                   {recoveryPhase === 'connected'
-                    ? `${formatShortModelName(selectedModel)}${latencyMs != null ? ` · ${latencyMs}ms` : ''}`
-                    : recoveryNote}
+                    ? `${formatShortModelName(selectedModel, openRouterModels)}${!isOpenRouterModel(selectedModel) && latencyMs != null ? ` · ${latencyMs}ms` : ''}`
+                    : cloudOnlyMode
+                      ? formatShortModelName(selectedModel, openRouterModels)
+                      : recoveryNote}
                 </span>
               </div>
             </div>
@@ -1886,6 +2158,7 @@ export default function App() {
               commands={PROMPT_COMMANDS}
               models={promptBarModels}
               defaultModel={selectedModel}
+              onModelSelect={handleModelSelect}
               efforts={EFFORT_LEVELS}
               defaultEffort={effort}
               onEffortChange={next => setEffort(next)}
@@ -1994,6 +2267,77 @@ export default function App() {
                 <pre className="preview-chunk-body">{previewDoc.preview_text || 'No text preview available.'}</pre>
               )}
             </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Passkey Unlock Modal for Locked Private Models */}
+      {unlockModalOpen ? (
+        <div
+          className="modal-backdrop"
+          onMouseDown={e => e.target === e.currentTarget && setUnlockModalOpen(false)}
+        >
+          <div className="modal-card" style={{ maxWidth: 380 }} role="dialog" aria-modal="true" aria-label="Unlock Model">
+            <div className="modal-header">
+              <div>
+                <h2>Unlock Model</h2>
+                <p>
+                  Enter access key to use{' '}
+                  <strong>{pendingLockedModel ? formatShortModelName(pendingLockedModel, openRouterModels) : 'this model'}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setUnlockModalOpen(false)}
+                aria-label="Close"
+              >
+                <HugeiconsIcon icon={Cancel01Icon} size={18} strokeWidth={2} />
+              </button>
+            </div>
+            <form className="modal-body" onSubmit={handleUnlockSubmit}>
+              <input
+                type="password"
+                inputMode="numeric"
+                autoFocus
+                placeholder="Enter access key…"
+                value={unlockInput}
+                onChange={e => {
+                  setUnlockInput(e.target.value);
+                  setUnlockError('');
+                }}
+                style={{
+                  width: '100%',
+                  padding: '11px 14px',
+                  borderRadius: 12,
+                  border: '1px solid rgba(255,255,255,0.14)',
+                  background: '#0b0b0e',
+                  color: '#fafafa',
+                  fontSize: 15,
+                  outline: 'none',
+                  boxSizing: 'border-box',
+                }}
+              />
+              {unlockError ? (
+                <p style={{ color: '#f87171', fontSize: 13, margin: '8px 0 0' }}>{unlockError}</p>
+              ) : null}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setUnlockModalOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={unlockBusy || !unlockInput.trim()}
+                >
+                  {unlockBusy ? 'Verifying…' : 'Unlock'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       ) : null}

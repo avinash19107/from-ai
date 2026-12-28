@@ -63,6 +63,7 @@ export interface PromptBarProps {
   commands?: PromptBarCommand[];
   models?: PromptBarModel[];
   defaultModel?: string;
+  onModelSelect?: (key: string) => boolean | void;
   efforts?: string[];
   defaultEffort?: string;
   onEffortChange?: (effort: string) => void;
@@ -250,6 +251,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   commands = DEFAULT_COMMANDS,
   models = DEFAULT_MODELS,
   defaultModel = '',
+  onModelSelect,
   efforts = DEFAULT_EFFORTS,
   defaultEffort = '',
   onEffortChange,
@@ -521,6 +523,11 @@ const PromptBar: React.FC<PromptBarProps> = ({
 
   const pick = (row: Row) => {
     if (open === 'model') {
+      const allowed = onModelSelect ? onModelSelect(row.key) : true;
+      if (allowed === false) {
+        setModelOpen(false);
+        return;
+      }
       setModelKey(row.key);
       setModelOpen(false);
       focusInput();

@@ -1,5 +1,6 @@
 import asyncio
 import atexit
+import hmac
 import json
 import os
 import re
@@ -163,6 +164,8 @@ DEFAULT_SAVED_MODELS = [
 ]
 # Ensures strictly ONE heavy GPU workload (Ollama chat OR SDXL-Turbo image gen) runs on T4 at a time
 _GPU_LOCK = asyncio.Lock()
+# Passkey required to use private Colab GPU models (Qwen 3.5, DeepSeek R1, /image)
+COLAB_LOCK_KEY = os.environ.get("COLAB_LOCK_KEY", "1234").strip()
 DEFAULT_SETTINGS: Dict[str, str] = {
     "ollama_url": "http://127.0.0.1:11434",
     "default_model": DEFAULT_MODEL,
@@ -1705,8 +1708,25 @@ def sse_event(event_type: str, data: Dict[str, Any]) -> str:
     return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+@app.post("/api/colab/unlock")
+def api_unlock_colab(payload: Dict[str, Any]) -> Dict[str, Any]:
+    provided = str(payload.get("key") or "").strip()
+    if COLAB_LOCK_KEY and not hmac.compare_digest(provided, COLAB_LOCK_KEY):
+        raise HTTPException(status_code=403, detail="Invalid access key.")
+    return {"unlocked": True}
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(payload: ChatStreamRequest, request: Request) -> StreamingResponse:
+    # Enforce passkey lock for all Colab GPU models (Ollama + /image)
+    if COLAB_LOCK_KEY:
+        provided_key = (request.headers.get("x-colab-key") or "").strip()
+        if not hmac.compare_digest(provided_key, COLAB_LOCK_KEY):
+            raise HTTPException(
+                status_code=403,
+                detail="This model is locked. Enter the access key to unlock.",
+            )
+
     settings = get_all_settings()
     ollama_url = normalize_ollama_url(settings["ollama_url"])
     if not ollama_url:
