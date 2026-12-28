@@ -46,7 +46,7 @@ export default defineConfig({
           if (id.includes('@hugeicons')) {
             return 'icons';
           }
-          return 'vendor';
+          return undefined;
         },
       },
     },
