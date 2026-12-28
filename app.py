@@ -77,8 +77,7 @@ DOC_GEN_SYSTEM_INSTRUCTIONS = (
 
 DEFAULT_MODEL = "qwen3.5:9b-q4_K_M"
 DEFAULT_SAVED_MODELS = [
-    {"name": "qwen3.5:9b-q4_K_M", "tag": "Primary · T4"},
-    {"name": "qwen3:8b", "tag": "Tested"},
+    {"name": "qwen3.5:9b-q4_K_M", "tag": "Primary"},
 ]
 DEFAULT_SETTINGS: Dict[str, str] = {
     "ollama_url": "http://127.0.0.1:11434",

@@ -48,7 +48,6 @@ import type {
   ConversationSummary,
   GeneratedFileItem,
   MemoryItem,
-  SavedModel,
   UploadedDocument,
 } from './types';
 
@@ -57,19 +56,8 @@ const SettingsModal = lazy(() =>
   import('./components/Modals').then(m => ({ default: m.SettingsModal }))
 );
 
-function parseSavedModels(raw?: string): SavedModel[] {
-  try {
-    if (!raw) return [{ name: 'qwen3.5:9b-q4_K_M', tag: 'Primary' }];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed
-        .filter(item => item && typeof item.name === 'string' && item.name.trim())
-        .map(item => ({ name: item.name.trim(), tag: String(item.tag || 'Custom').trim() }));
-    }
-  } catch {
-    /* ignore */
-  }
-  return [{ name: 'qwen3.5:9b-q4_K_M', tag: 'Primary' }];
+function isEmbeddingModel(name: string): boolean {
+  return /(embed|bge-|e5-|minilm|rerank)/i.test(name);
 }
 
 const CONV_CACHE_KEY = 'from-cached-conversations';
@@ -1229,36 +1217,26 @@ export default function App() {
   }, [activeConv, memories, settings.memory_enabled, contextLimit]);
 
   const promptBarModels = useMemo<PromptBarModel[]>(() => {
-    const saved = parseSavedModels(settings.saved_models);
-    const liveSet = new Set(connected ? availableModels : []);
     const byName = new Map<string, PromptBarModel>();
-
-    for (const m of saved) {
-      byName.set(m.name, {
-        key: m.name,
-        name: formatShortModelName(m.name),
-        tag: liveSet.has(m.name) ? 'Live' : m.tag || 'Saved',
-      });
-    }
     for (const liveName of availableModels) {
-      if (!liveName) continue;
+      if (!liveName || isEmbeddingModel(liveName)) continue;
       if (!byName.has(liveName)) {
         byName.set(liveName, {
           key: liveName,
           name: formatShortModelName(liveName),
-          tag: connected ? 'Live' : 'Ollama',
+          tag: connected ? 'Live' : '',
         });
       }
     }
-    if (selectedModel && !byName.has(selectedModel)) {
+    if (selectedModel && !isEmbeddingModel(selectedModel) && !byName.has(selectedModel)) {
       byName.set(selectedModel, {
         key: selectedModel,
         name: formatShortModelName(selectedModel),
-        tag: 'Active',
+        tag: '',
       });
     }
     return Array.from(byName.values());
-  }, [availableModels, connected, selectedModel, settings.saved_models]);
+  }, [availableModels, connected, selectedModel]);
 
   const promptBarSources = useMemo<PromptBarSource[]>(
     () => [
