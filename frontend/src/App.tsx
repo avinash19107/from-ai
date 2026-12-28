@@ -28,7 +28,6 @@ import PromptBar, {
 import PeekRating from './components/reactbits/PeekRating';
 import ThoughtLine from './components/reactbits/ThoughtLine';
 
-import GargantuaBackground from './components/GargantuaBackground';
 import { api, streamChat } from './api';
 import {
   fetchGitHubEndpoint,
@@ -1279,7 +1278,6 @@ export default function App() {
     return conversations.filter(c => c.title.toLowerCase().includes(q));
   }, [conversations, searchQuery]);
 
-  const hasMessages = Boolean(activeConv && activeConv.messages.length > 0);
   const pendingDocs = useMemo(
     () => (activeConv?.documents || []).filter(d => !d.message_id),
     [activeConv?.documents]
@@ -1287,8 +1285,6 @@ export default function App() {
 
   return (
     <div className="studio-shell">
-      <GargantuaBackground dimmed={hasMessages} sidebarOpen={sidebarOpen} />
-
       {/* Universal file picker */}
       <input
         ref={fileInputRef}
