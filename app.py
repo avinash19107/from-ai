@@ -1,8 +1,11 @@
 import asyncio
+import atexit
 import json
 import os
 import re
+import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -13,6 +16,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 import httpx
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -56,11 +60,83 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("FROM_DATA_DIR") or (BASE_DIR / "data")).resolve()
 GENERATED_DIR = DATA_DIR / "generated"
 STATIC_DIR = BASE_DIR / "static"
-DB_PATH = DATA_DIR / "from_chat.db"
+DRIVE_DB_PATH = DATA_DIR / "from_chat.db"
+
+# On Google Colab Drive FUSE mounts, running SQLite directly on /content/drive takes 3-25 SECONDS per query!
+# Instead, run active SQLite on local NVMe SSD (/tmp/from_ai_fast) for <1ms queries and atomically sync to Drive in background.
+_USE_LOCAL_DB_MIRROR = "/content/drive" in str(DATA_DIR).replace("\\", "/") or os.environ.get("FROM_FAST_SQLITE") == "1"
+if _USE_LOCAL_DB_MIRROR:
+    _FAST_DB_DIR = Path("/tmp/from_ai_fast")
+    _FAST_DB_DIR.mkdir(parents=True, exist_ok=True)
+    DB_PATH = _FAST_DB_DIR / "from_chat.db"
+else:
+    DB_PATH = DRIVE_DB_PATH
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 GENERATED_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+_SYNC_LOCK = threading.Lock()
+_SYNC_TIMER: Optional[threading.Timer] = None
+_DB_DIRTY = False
+
+DOC_META_COLS = (
+    "id, conversation_id, message_id, filename, extension, mime_type, size_bytes, "
+    "file_kind, summary_label, metadata_json, preview_text, ocr_used, warnings_json, total_tokens, created_at"
+)
+
+
+def _sync_db_to_drive_now() -> None:
+    global _DB_DIRTY
+    if not _USE_LOCAL_DB_MIRROR or not DB_PATH.is_file():
+        return
+    with _SYNC_LOCK:
+        _DB_DIRTY = False
+        tmp_path = DATA_DIR / "from_chat.db.sync_tmp"
+        src = None
+        dst = None
+        try:
+            src = sqlite3.connect(DB_PATH, timeout=15.0)
+            dst = sqlite3.connect(tmp_path, timeout=15.0)
+            src.backup(dst)
+            dst.close()
+            dst = None
+            src.close()
+            src = None
+            os.replace(tmp_path, DRIVE_DB_PATH)
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except Exception:
+                pass
+        finally:
+            if dst is not None:
+                try:
+                    dst.close()
+                except Exception:
+                    pass
+            if src is not None:
+                try:
+                    src.close()
+                except Exception:
+                    pass
+
+
+def _schedule_drive_sync() -> None:
+    global _SYNC_TIMER, _DB_DIRTY
+    if not _USE_LOCAL_DB_MIRROR:
+        return
+    _DB_DIRTY = True
+    if _SYNC_TIMER is not None and _SYNC_TIMER.is_alive():
+        return
+    t = threading.Timer(1.5, _sync_db_to_drive_now)
+    t.daemon = True
+    _SYNC_TIMER = t
+    t.start()
+
+
+atexit.register(_sync_db_to_drive_now)
 
 _VISION_CACHE: Dict[str, bool] = {}
 
@@ -219,18 +295,34 @@ def is_truthy(val: Optional[str]) -> bool:
 
 @contextmanager
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    before_changes = conn.total_changes
     try:
         yield conn
+        wrote = conn.total_changes > before_changes
         conn.commit()
+        if wrote:
+            _schedule_drive_sync()
     finally:
         conn.close()
 
 
 def init_db() -> None:
+    if _USE_LOCAL_DB_MIRROR and DRIVE_DB_PATH.is_file():
+        # Copy Drive DB to fast local SSD once at startup so reads/writes run at <1ms
+        if not DB_PATH.is_file() or DRIVE_DB_PATH.stat().st_mtime > DB_PATH.stat().st_mtime:
+            try:
+                shutil.copy2(DRIVE_DB_PATH, DB_PATH)
+            except Exception:
+                pass
+
     with get_db() as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        conn.execute("PRAGMA cache_size = -32000;")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -313,6 +405,10 @@ def init_db() -> None:
                 results_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages (conversation_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_documents_conv_created ON documents (conversation_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_chunks_doc_idx ON document_chunks (document_id, chunk_index);
 
             CREATE TABLE IF NOT EXISTS generated_files (
                 id TEXT PRIMARY KEY,
@@ -879,6 +975,7 @@ class InlineThinkParser:
 
 
 app = FastAPI(title="FROM", version="2.1.0")
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -890,6 +987,11 @@ app.add_middleware(
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
+
+
+@app.on_event("shutdown")
+def on_shutdown() -> None:
+    _sync_db_to_drive_now()
 
 
 # --- Presets & Settings ---
@@ -1196,7 +1298,7 @@ def get_conversation(conv_id: str) -> Dict[str, Any]:
             (conv_id,),
         ).fetchall()
         doc_rows = conn.execute(
-            "SELECT * FROM documents WHERE conversation_id = ? ORDER BY created_at ASC",
+            f"SELECT {DOC_META_COLS} FROM documents WHERE conversation_id = ? ORDER BY created_at ASC",
             (conv_id,),
         ).fetchall()
         gen_rows = conn.execute(
@@ -1337,7 +1439,7 @@ async def upload_conversation_files(
 def list_conversation_files(conv_id: str) -> Dict[str, Any]:
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT * FROM documents WHERE conversation_id = ? ORDER BY created_at ASC",
+            f"SELECT {DOC_META_COLS} FROM documents WHERE conversation_id = ? ORDER BY created_at ASC",
             (conv_id,),
         ).fetchall()
     return {"documents": [serialize_doc_row(r) for r in rows]}
