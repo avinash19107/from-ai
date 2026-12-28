@@ -24,8 +24,18 @@ const FALLBACK_FREE_MODELS: Array<{ raw_id: string; name: string; tag: string }>
   { raw_id: 'google/gemma-4-26b-a4b-it:free', name: 'Gemma 4 26B', tag: 'Open' },
 ];
 
+const FRIENDLY_NAMES: Record<string, string> = {
+  'openrouter/free': 'Auto Free',
+  'z-ai/glm-5.3:free': 'GLM 5.3',
+  'nvidia/nemotron-3-ultra-550b-a55b:free': 'Nemotron 3 Ultra',
+  'google/gemma-4-31b-it:free': 'Gemma 4 31B',
+  'google/gemma-4-26b-a4b-it:free': 'Gemma 4 26B',
+  'prime-intellect/intellect-4:free': 'INTELLECT-4',
+  'nvidia/nemotron-3.5-super-vl:free': 'Nemotron 3.5 Super VL',
+};
+
 function formatModelLabel(rawId: string, apiName?: string): string {
-  if (rawId === 'openrouter/free') return 'Auto Free';
+  if (FRIENDLY_NAMES[rawId]) return FRIENDLY_NAMES[rawId];
   if (apiName) {
     const cleaned = apiName
       .replace(/^[^:]+:\s*/, '')
