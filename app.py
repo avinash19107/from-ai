@@ -29,6 +29,10 @@ from document_engine import (
     process_uploaded_bytes,
     select_document_context,
 )
+from image_engine import (
+    extract_image_prompt,
+    generate_image_single_gpu,
+)
 from rag_and_eval import (
     DEFAULT_EMBED_MODEL,
     embed_texts,
@@ -78,7 +82,10 @@ DOC_GEN_SYSTEM_INSTRUCTIONS = (
 DEFAULT_MODEL = "qwen3.5:9b-q4_K_M"
 DEFAULT_SAVED_MODELS = [
     {"name": "qwen3.5:9b-q4_K_M", "tag": "Primary"},
+    {"name": "deepseek-r1:8b", "tag": "Reasoning"},
 ]
+# Ensures strictly ONE heavy GPU workload (Ollama chat OR SDXL-Turbo image gen) runs on T4 at a time
+_GPU_LOCK = asyncio.Lock()
 DEFAULT_SETTINGS: Dict[str, str] = {
     "ollama_url": "http://127.0.0.1:11434",
     "default_model": DEFAULT_MODEL,
@@ -1079,109 +1086,6 @@ async def list_models() -> Dict[str, Any]:
         }
 
 
-_OPENROUTER_CACHE: Dict[str, Any] = {"at": 0.0, "models": []}
-_OPENROUTER_FALLBACK_FREE = [
-    {"raw_id": "openrouter/free", "name": "Auto Free", "tag": "Cloud"},
-    {"raw_id": "google/gemma-4-31b-it:free", "name": "Gemma 4 31B", "tag": "Cloud"},
-    {"raw_id": "nvidia/nemotron-3-ultra-550b-a55b:free", "name": "Nemotron 3 Ultra", "tag": "Cloud"},
-    {"raw_id": "z-ai/glm-5.3:free", "name": "GLM 5.3", "tag": "Cloud"},
-    {"raw_id": "google/gemma-4-26b-a4b-it:free", "name": "Gemma 4 26B", "tag": "Cloud"},
-]
-
-
-def get_openrouter_api_key() -> str:
-    return os.environ.get("OPENROUTER_API_KEY", "").strip()
-
-
-def format_openrouter_label(raw_id: str, api_name: str = "") -> str:
-    if raw_id == "openrouter/free":
-        return "Auto Free"
-    if api_name:
-        cleaned = re.sub(r"^[^:]+:\s*", "", api_name)
-        cleaned = re.sub(r"\s*\(free\)\s*$", "", cleaned, flags=re.IGNORECASE).strip()
-        cleaned = re.sub(r"\s+", " ", cleaned)
-        if 2 <= len(cleaned) <= 28:
-            return cleaned
-    slug = re.sub(r":free$", "", raw_id.split("/")[-1], flags=re.IGNORECASE)
-    return " ".join(w.capitalize() for w in re.split(r"[-_]+", slug) if w)[:26]
-
-
-async def get_openrouter_models() -> Dict[str, Any]:
-    api_key = get_openrouter_api_key()
-    if not api_key:
-        return {"enabled": False, "models": []}
-
-    custom_raw = os.environ.get("OPENROUTER_MODELS", "").strip()
-    if custom_raw:
-        items = []
-        for raw_id in [s.strip() for s in custom_raw.split(",") if s.strip()]:
-            items.append(
-                {
-                    "id": f"or:{raw_id}",
-                    "raw_id": raw_id,
-                    "name": format_openrouter_label(raw_id),
-                    "tag": "Cloud" if raw_id.endswith(":free") else "Pro",
-                }
-            )
-        return {"enabled": True, "models": items}
-
-    now = time.time()
-    if _OPENROUTER_CACHE["models"] and (now - _OPENROUTER_CACHE["at"] < 600):
-        return {"enabled": True, "models": _OPENROUTER_CACHE["models"]}
-
-    priority = [
-        "google/gemma-4-31b-it:free",
-        "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "z-ai/glm-5.3:free",
-        "prime-intellect/intellect-4:free",
-        "nvidia/nemotron-3.5-super-vl:free",
-        "google/gemma-4-26b-a4b-it:free",
-        "openrouter/free",
-    ]
-    try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.get("https://openrouter.ai/api/v1/models")
-        if resp.status_code == 200:
-            data = resp.json().get("data", [])
-            free = [
-                m
-                for m in data
-                if m.get("id")
-                and not str(m["id"]).startswith("~")
-                and not re.search(r"(embed|bge-|minilm|rerank|toolcall)", str(m["id"]), re.I)
-                and (str(m["id"]) == "openrouter/free" or str(m["id"]).endswith(":free"))
-            ]
-            free.sort(
-                key=lambda m: priority.index(str(m["id"])) if str(m["id"]) in priority else 999
-            )
-            items = [
-                {
-                    "id": f"or:{m['id']}",
-                    "raw_id": str(m["id"]),
-                    "name": format_openrouter_label(str(m["id"]), str(m.get("name", ""))),
-                    "tag": "Cloud",
-                }
-                for m in free[:8]
-            ]
-            if items:
-                _OPENROUTER_CACHE["at"] = now
-                _OPENROUTER_CACHE["models"] = items
-                return {"enabled": True, "models": items}
-    except Exception:
-        pass
-
-    fallback = [
-        {"id": f"or:{m['raw_id']}", "raw_id": m["raw_id"], "name": m["name"], "tag": m["tag"]}
-        for m in _OPENROUTER_FALLBACK_FREE
-    ]
-    return {"enabled": True, "models": fallback}
-
-
-@app.get("/api/openrouter/models")
-async def api_list_openrouter_models() -> Dict[str, Any]:
-    return await get_openrouter_models()
-
-
 @app.post("/api/models/pull")
 async def pull_model(payload: PullModelRequest, request: Request) -> StreamingResponse:
     settings = get_all_settings()
@@ -1499,7 +1403,7 @@ def api_generate_document(payload: GenerateDocumentRequest) -> Dict[str, Any]:
 
 
 @app.get("/api/generated/{file_id}/download")
-def download_generated_file(file_id: str):
+def download_generated_file(file_id: str, inline: bool = False):
     # Strict UUID validation prevents any path traversal
     try:
         uuid.UUID(file_id)
@@ -1520,15 +1424,20 @@ def download_generated_file(file_id: str):
         if candidate.is_file():
             target_path = candidate
     else:
-        for ext in SUPPORTED_OUTPUT_FORMATS:
+        for ext in (*SUPPORTED_OUTPUT_FORMATS, "png", "jpg", "webp"):
             candidate = GENERATED_DIR / f"{file_id}.{ext}"
             if candidate.is_file():
                 target_path = candidate
                 download_name = f"document.{ext}"
+                fmt = ext
                 break
 
     if not target_path:
         raise HTTPException(status_code=404, detail="Generated file not found")
+
+    if inline and fmt in ("png", "jpg", "jpeg", "webp"):
+        media = "image/jpeg" if fmt in ("jpg", "jpeg") else f"image/{fmt}"
+        return FileResponse(path=target_path, media_type=media)
 
     return FileResponse(
         path=target_path,
@@ -1836,14 +1745,14 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
                 parsed_chunks.append(cd)
             chunks_by_doc[d["id"]] = parsed_chunks
 
-    # Smart Model / Effort Routing (skip when user explicitly picked an OpenRouter cloud model)
+    # Smart Model / Effort Routing
     routed_model, routed_think, route_reason = route_request(
         user_text=latest_user_text,
         default_model=active_model,
         fast_model=fast_model,
         effort=effort,
         has_docs=bool(conv_docs),
-        smart_routing_enabled=smart_routing_enabled and not active_model.lower().startswith("or:"),
+        smart_routing_enabled=smart_routing_enabled,
     )
     active_model = routed_model
     if effort == "low":
@@ -1870,11 +1779,9 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
     )
     use_vision = False
     if doc_images_b64:
-        if active_model.lower().startswith("or:"):
-            use_vision = bool(re.search(r"(vl|vision|gemma-4|gemini|gpt-4|claude|omni)", active_model, re.I))
-        else:
-            use_vision = await model_supports_vision(ollama_url, active_model)
+        use_vision = await model_supports_vision(ollama_url, active_model)
     requested_file_fmt = detect_requested_output_format(latest_user_text)
+    image_gen_prompt = None if (payload.document_ids or requested_file_fmt) else extract_image_prompt(latest_user_text)
 
     # Run callable agent tools (/web, /cve, /ip, /calc or automatic CVE/web lookup)
     tool_context_text, tool_trace = await run_auto_tools_for_prompt(
@@ -1897,13 +1804,132 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
                 "user_message_id": user_msg_id,
                 "assistant_message_id": assistant_msg_id,
                 "title": new_title,
-                "model": active_model,
+                "model": "sdxl-turbo" if image_gen_prompt else active_model,
                 "effort": payload.effort or "",
-                "route": route_reason,
+                "route": "image-gen" if image_gen_prompt else route_reason,
                 "recalled_memories": len(recalled_memories),
-                "tools": tool_trace,
+                "tools": [] if image_gen_prompt else tool_trace,
             },
         )
+
+        # Free local single-GPU Image Generation path (/image <prompt> or "generate an image of ...")
+        if image_gen_prompt:
+            img_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+            loop = asyncio.get_running_loop()
+
+            def _push_progress(step_msg: str) -> None:
+                loop.call_soon_threadsafe(img_queue.put_nowait, ("progress", step_msg))
+
+            async def _run_img_job() -> None:
+                try:
+                    async with _GPU_LOCK:
+                        result = await generate_image_single_gpu(
+                            prompt=image_gen_prompt,
+                            ollama_url=ollama_url,
+                            out_dir=GENERATED_DIR,
+                            progress_cb=_push_progress,
+                        )
+                    await img_queue.put(("result", result))
+                except Exception as exc:
+                    await img_queue.put(("error", str(exc)))
+
+            img_task = asyncio.create_task(_run_img_job())
+            img_result: Optional[Dict[str, Any]] = None
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        kind, item = await asyncio.wait_for(img_queue.get(), timeout=6.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if kind == "progress":
+                        step_line = f"{item}\n"
+                        full_thinking.append(step_line)
+                        yield sse_event("thinking", {"delta": step_line})
+                    elif kind == "error":
+                        yield sse_event("error", {"error": str(item)})
+                        return
+                    elif kind == "result":
+                        img_result = item
+                        break
+            finally:
+                if not img_task.done():
+                    img_task.cancel()
+
+            if not img_result:
+                return
+
+            now = utc_now()
+            fid = img_result["id"]
+            fname = img_result["filename"]
+            caption = f"Generated image for **{image_gen_prompt}**"
+            gen_record = {
+                "id": fid,
+                "filename": fname,
+                "format": "png",
+                "mime_type": "image/png",
+                "size_bytes": img_result["size_bytes"],
+                "download_url": f"/api/generated/{fid}/download",
+            }
+            img_metrics = {
+                "model": "sdxl-turbo",
+                "effort": "",
+                "elapsed_sec": img_result["elapsed_sec"],
+            }
+            with get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO messages (id, conversation_id, role, content, thinking, metrics_json, rating, created_at)
+                    VALUES (?, ?, 'assistant', ?, ?, ?, 0, ?)
+                    """,
+                    (
+                        assistant_msg_id,
+                        payload.conversation_id,
+                        caption,
+                        "".join(full_thinking),
+                        json.dumps(img_metrics),
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO generated_files (id, conversation_id, message_id, filename, format, mime_type, size_bytes, file_path, created_at)
+                    VALUES (?, ?, ?, ?, 'png', 'image/png', ?, ?, ?)
+                    """,
+                    (
+                        fid,
+                        payload.conversation_id,
+                        assistant_msg_id,
+                        fname,
+                        img_result["size_bytes"],
+                        img_result["file_path"],
+                        now,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                    (now, payload.conversation_id),
+                )
+
+            yield sse_event("token", {"delta": caption})
+            yield sse_event(
+                "files_generated",
+                {
+                    "assistant_message_id": assistant_msg_id,
+                    "files": [gen_record],
+                    "clean_content": caption,
+                },
+            )
+            yield sse_event(
+                "done",
+                {
+                    "assistant_message_id": assistant_msg_id,
+                    "metrics": img_metrics,
+                },
+            )
+            return
 
         # Check if active unsummarized context exceeds threshold -> auto-compact!
         summarized_until = int(conv_dict.get("summarized_until_rowid") or 0)
@@ -1988,9 +2014,6 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
                 entry["images"] = doc_images_b64[:4]
             ollama_messages.append(entry)
 
-        is_openrouter = active_model.lower().startswith("or:")
-        openrouter_model_id = active_model[3:].strip() if is_openrouter else ""
-
         ollama_body: Dict[str, Any] = {
             "model": active_model,
             "messages": ollama_messages,
@@ -2010,141 +2033,28 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
         timeout = httpx.Timeout(connect=20.0, read=None, write=30.0, pool=20.0)
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
-        async def pump_openrouter() -> None:
-            api_key = get_openrouter_api_key()
-            if not api_key:
-                await queue.put(("error", "OpenRouter API key is not configured on this server."))
-                await queue.put(("eof", None))
-                return
-
-            or_messages: List[Dict[str, Any]] = []
-            for m_entry in ollama_messages:
-                imgs = m_entry.get("images") or []
-                if imgs:
-                    parts: List[Dict[str, Any]] = [{"type": "text", "text": m_entry.get("content", "")}]
-                    for b64 in imgs:
-                        parts.append(
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
-                        )
-                    or_messages.append({"role": m_entry["role"], "content": parts})
-                else:
-                    or_messages.append({"role": m_entry["role"], "content": m_entry.get("content", "")})
-
-            or_body: Dict[str, Any] = {
-                "model": openrouter_model_id or "openrouter/free",
-                "messages": or_messages,
-                "stream": True,
-                "temperature": base_temp,
-                "top_p": float(settings.get("top_p", "0.9")),
-            }
-            if force_json_output:
-                or_body["response_format"] = {"type": "json_object"}
-
-            or_eval_count = 0
-            try:
-                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-                    async with client.stream(
-                        "POST",
-                        "https://openrouter.ai/api/v1/chat/completions",
-                        headers={
-                            "Authorization": f"Bearer {api_key}",
-                            "Content-Type": "application/json",
-                            "HTTP-Referer": "https://from-ai.vercel.app",
-                            "X-Title": "FROM",
-                        },
-                        json=or_body,
-                    ) as resp:
-                        if resp.status_code != 200:
-                            raw_err = (await resp.aread()).decode("utf-8", errors="replace")
-                            try:
-                                parsed_err = json.loads(raw_err)
-                                msg_err = (parsed_err.get("error") or {}).get("message") or raw_err[:240]
-                            except Exception:
-                                msg_err = raw_err[:240]
-                            await queue.put(("error", f"Model HTTP {resp.status_code}: {msg_err}"))
-                            return
-
-                        async for raw_line in resp.aiter_lines():
-                            line = raw_line.strip()
-                            if not line or line.startswith(":") or not line.startswith("data:"):
-                                continue
-                            data_str = line[5:].strip()
-                            if data_str == "[DONE]":
-                                break
-                            try:
-                                parsed = json.loads(data_str)
-                            except json.JSONDecodeError:
-                                continue
-                            if parsed.get("error"):
-                                err_obj = parsed["error"]
-                                msg_err = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                                await queue.put(("error", str(msg_err)))
-                                return
-                            choices = parsed.get("choices") or []
-                            delta = (choices[0].get("delta") or {}) if choices else {}
-                            reasoning = delta.get("reasoning") or delta.get("reasoning_content") or ""
-                            content_delta = delta.get("content") or ""
-                            usage = parsed.get("usage") or {}
-                            if usage.get("completion_tokens"):
-                                or_eval_count = int(usage["completion_tokens"])
-                            elif content_delta:
-                                or_eval_count += max(1, len(content_delta) // 4)
-                            if reasoning or content_delta:
-                                await queue.put(
-                                    (
-                                        "line",
-                                        json.dumps(
-                                            {
-                                                "message": {
-                                                    "thinking": reasoning,
-                                                    "content": content_delta,
-                                                },
-                                                "done": False,
-                                            }
-                                        ),
-                                    )
-                                )
-
-                elapsed_ns = int(max(0.05, time.perf_counter() - started_at) * 1e9)
-                await queue.put(
-                    (
-                        "line",
-                        json.dumps(
-                            {
-                                "message": {"content": ""},
-                                "done": True,
-                                "eval_count": or_eval_count or None,
-                                "eval_duration": elapsed_ns if or_eval_count else None,
-                            }
-                        ),
-                    )
-                )
-            except Exception as exc:
-                await queue.put(("error", f"Cloud model error: {exc}"))
-            finally:
-                await queue.put(("eof", None))
-
         async def pump_ollama() -> None:
             try:
-                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-                    async with client.stream(
-                        "POST", f"{ollama_url}/api/chat", json=ollama_body
-                    ) as resp:
-                        if resp.status_code != 200:
-                            raw_err = (await resp.aread()).decode("utf-8", errors="replace")
-                            if resp.status_code == 403:
-                                err_msg = (
-                                    "Ollama returned 403 Forbidden. Restart your Colab tunnel with "
-                                    '--http-host-header="localhost:11434".'
-                                )
-                            else:
-                                err_msg = f"Ollama HTTP {resp.status_code}: {raw_err[:300]}"
-                            await queue.put(("error", err_msg))
-                            return
+                async with _GPU_LOCK:
+                    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                        async with client.stream(
+                            "POST", f"{ollama_url}/api/chat", json=ollama_body
+                        ) as resp:
+                            if resp.status_code != 200:
+                                raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                                if resp.status_code == 403:
+                                    err_msg = (
+                                        "Ollama returned 403 Forbidden. Restart your Colab tunnel with "
+                                        '--http-host-header="localhost:11434".'
+                                    )
+                                else:
+                                    err_msg = f"Ollama HTTP {resp.status_code}: {raw_err[:300]}"
+                                await queue.put(("error", err_msg))
+                                return
 
-                        async for line in resp.aiter_lines():
-                            if line.strip():
-                                await queue.put(("line", line))
+                            async for line in resp.aiter_lines():
+                                if line.strip():
+                                    await queue.put(("line", line))
             except httpx.ConnectError:
                 await queue.put(
                     (
@@ -2157,7 +2067,7 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
             finally:
                 await queue.put(("eof", None))
 
-        pump_task = asyncio.create_task(pump_openrouter() if is_openrouter else pump_ollama())
+        pump_task = asyncio.create_task(pump_ollama())
         try:
             while True:
                 if await request.is_disconnected():
@@ -2315,14 +2225,13 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
 
             # Non-blocking background cross-chat memory extraction
             if memory_enabled and final_content and not payload.regenerate:
-                bg_model = settings.get("default_model", DEFAULT_MODEL) if is_openrouter else active_model
                 task = asyncio.create_task(
                     extract_memories_background(
                         payload.conversation_id,
                         latest_user_text,
                         final_content,
                         ollama_url,
-                        bg_model,
+                        active_model,
                     )
                 )
                 _BACKGROUND_TASKS.add(task)

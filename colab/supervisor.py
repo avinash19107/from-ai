@@ -26,7 +26,7 @@ GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
 REPO_DIR = os.environ.get("REPO_DIR", "/content/from-ai").strip()
 DATA_DIR = os.environ.get("FROM_DATA_DIR", "/content/drive/MyDrive/from-ai/data").strip()
-REQUIRED_MODELS = ["qwen3.5:9b-q4_K_M", "nomic-embed-text"]
+REQUIRED_MODELS = ["qwen3.5:9b-q4_K_M", "deepseek-r1:8b", "nomic-embed-text"]
 TUNNEL_LOG = "/tmp/cloudflared.log"
 FALLBACK_TUNNEL_LOG = "/tmp/fallback_tunnel.log"
 URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
@@ -54,7 +54,24 @@ def get_local_health() -> dict | None:
     return None
 
 
-def ensure_ollama() -> None:
+def ensure_image_deps() -> None:
+    """Ensures diffusers/accelerate/safetensors are installed for free local SDXL-Turbo image generation."""
+    try:
+        import diffusers  # noqa: F401
+        import accelerate  # noqa: F401
+        return
+    except ImportError:
+        log("Installing SDXL-Turbo image generation libraries (diffusers, transformers, accelerate, safetensors)...")
+        subprocess.run(
+            ["pip", "install", "-q", "diffusers", "transformers", "accelerate", "safetensors"],
+            check=False,
+        )
+
+
+def ensure_ollama(force_restart: bool = False) -> None:
+    if force_restart:
+        subprocess.run(["pkill", "-f", "ollama serve"], stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
     if is_http_ok("http://127.0.0.1:11434/api/tags", timeout=4):
         return
     env = os.environ.copy()
@@ -62,6 +79,9 @@ def ensure_ollama() -> None:
     env["OLLAMA_ORIGINS"] = "*"
     env["OLLAMA_FLASH_ATTENTION"] = "1"
     env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
+    # Strictly enforce ONLY ONE model loaded in T4 GPU VRAM at any moment!
+    env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+    env["OLLAMA_NUM_PARALLEL"] = "1"
     subprocess.Popen(
         ["ollama", "serve"],
         stdout=open("/tmp/ollama.log", "a"),
@@ -70,7 +90,7 @@ def ensure_ollama() -> None:
     )
     for _ in range(35):
         if is_http_ok("http://127.0.0.1:11434/api/tags", timeout=3):
-            log("Ollama server ready.")
+            log("Ollama server ready (strict single-model VRAM lock: OLLAMA_MAX_LOADED_MODELS=1).")
             return
         time.sleep(1)
     raise RuntimeError("Ollama server failed to start — check /tmp/ollama.log")
@@ -347,7 +367,8 @@ def verify_public_health(public_url: str) -> tuple[bool, str]:
 
 def main() -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
-    ensure_ollama()
+    ensure_image_deps()
+    ensure_ollama(force_restart=True)
     ensure_models()
     prewarm_model()
     ensure_backend(force_restart=True)

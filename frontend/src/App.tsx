@@ -28,7 +28,7 @@ import PromptBar, {
 import PeekRating from './components/reactbits/PeekRating';
 import ThoughtLine from './components/reactbits/ThoughtLine';
 
-import { api, streamChat, streamOpenRouterEdge, type OpenRouterModelOption } from './api';
+import { api, streamChat } from './api';
 import {
   fetchGitHubEndpoint,
   getApiBase,
@@ -61,7 +61,6 @@ function isEmbeddingModel(name: string): boolean {
 }
 
 const CONV_CACHE_KEY = 'from-cached-conversations';
-const LOCAL_CLOUD_CONVS_KEY = 'from-local-cloud-conversations';
 
 function loadCachedConversations(): ConversationSummary[] {
   try {
@@ -76,40 +75,6 @@ function loadCachedConversations(): ConversationSummary[] {
   return [];
 }
 
-function loadLocalCloudConvs(): ConversationDetail[] {
-  try {
-    const raw = localStorage.getItem(LOCAL_CLOUD_CONVS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed as ConversationDetail[];
-    }
-  } catch {
-    /* ignore */
-  }
-  return [];
-}
-
-function saveLocalCloudConvs(convs: ConversationDetail[]): void {
-  try {
-    localStorage.setItem(LOCAL_CLOUD_CONVS_KEY, JSON.stringify(convs.slice(0, 25)));
-  } catch {
-    /* ignore */
-  }
-}
-
-function toSummary(conv: ConversationDetail): ConversationSummary {
-  return {
-    id: conv.id,
-    title: conv.title,
-    model: conv.model,
-    preset_id: conv.preset_id,
-    system_prompt: conv.system_prompt,
-    created_at: conv.created_at,
-    updated_at: conv.updated_at,
-    message_count: conv.messages.length,
-  };
-}
-
 const DEFAULT_SETTINGS: AppSettings = {
   ollama_url: 'http://127.0.0.1:11434',
   default_model: 'qwen3.5:9b-q4_K_M',
@@ -120,6 +85,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 const PROMPT_COMMANDS: PromptBarCommand[] = [
+  { key: 'image', name: '/image', description: 'Generate an image from a text prompt' },
   { key: 'web', name: '/web', description: 'Live DuckDuckGo web search for current info' },
   { key: 'cve', name: '/cve', description: 'Lookup real CVE details & CVSS score on NVD NIST' },
   { key: 'ip', name: '/ip', description: 'Validate IPv4/IPv6/CIDR via Python ipaddress' },
@@ -152,14 +118,8 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatShortModelName(raw: string, openRouterList?: OpenRouterModelOption[]): string {
-  if (openRouterList?.length) {
-    const found = openRouterList.find(m => m.id === raw);
-    if (found) return found.name;
-  }
-  const cleanRaw = raw.replace(/^or:/i, '');
-  const slug = cleanRaw.includes('/') ? cleanRaw.split('/').pop() || cleanRaw : cleanRaw;
-  const base = slug.split(':')[0].trim();
+function formatShortModelName(raw: string): string {
+  const base = raw.split(':')[0].trim();
   const known: Record<string, string> = {
     'qwen3.5': 'Qwen 3.5',
     qwen3: 'Qwen 3',
@@ -173,7 +133,6 @@ function formatShortModelName(raw: string, openRouterList?: OpenRouterModelOptio
     gemma2: 'Gemma 2',
     phi4: 'Phi 4',
     mistral: 'Mistral',
-    free: 'Auto Free',
   };
   const lower = base.toLowerCase();
   if (known[lower]) return known[lower];
@@ -261,9 +220,6 @@ export default function App() {
   const [conversations, setConversations] = useState<ConversationSummary[]>(() => loadCachedConversations());
   const [activeConv, setActiveConv] = useState<ConversationDetail | null>(null);
   const [availableModels, setAvailableModels] = useState<string[]>([DEFAULT_SETTINGS.default_model]);
-  const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModelOption[]>([]);
-  const [openRouterViaEdge, setOpenRouterViaEdge] = useState<boolean>(false);
-  const [colabHasOpenRouter, setColabHasOpenRouter] = useState<boolean>(false);
   const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_SETTINGS.default_model);
   const [effort, setEffort] = useState<string>('High');
 
@@ -342,36 +298,13 @@ export default function App() {
     }
   }, []);
 
-  // Preload MarkdownView chunk silently during idle & discover 24/7 Vercel Edge OpenRouter models
+  // Preload MarkdownView chunk silently during idle right after initial paint
   useEffect(() => {
     const id = window.setTimeout(() => {
       import('./components/MarkdownView').catch(() => {});
     }, 350);
-    api
-      .listOpenRouterEdgeModels()
-      .then(res => {
-        if (res.enabled && res.models.length > 0) {
-          setOpenRouterViaEdge(true);
-          setOpenRouterModels(prev => (prev.length > 0 ? prev : res.models));
-        }
-      })
-      .catch(() => {});
     return () => window.clearTimeout(id);
   }, []);
-
-  // When Colab is offline but 24/7 Vercel Edge OpenRouter is enabled, seamlessly switch to Cloud mode
-  const cloudOnlyMode = !connected && openRouterViaEdge && openRouterModels.length > 0;
-  useEffect(() => {
-    if (!cloudOnlyMode) return;
-    if (!selectedModel.toLowerCase().startsWith('or:') && openRouterModels[0]) {
-      setSelectedModel(openRouterModels[0].id);
-    }
-    const localConvs = loadLocalCloudConvs();
-    if (localConvs.length > 0) {
-      setConversations(prev => (prev.length > 0 ? prev : localConvs.map(toSummary)));
-      localConvs.forEach(c => convCacheRef.current.set(c.id, c));
-    }
-  }, [cloudOnlyMode, openRouterModels, selectedModel]);
 
   const loadConversations = useCallback(async () => {
     const res = await api.listConversations();
@@ -409,17 +342,8 @@ export default function App() {
           return curr;
         });
       }
-      // Load long-term memories & OpenRouter backend models lazily in background (non-blocking)
+      // Load long-term memories lazily in background (non-blocking)
       api.listMemories().then(memRes => setMemories(memRes.memories)).catch(() => {});
-      api
-        .listOpenRouterBackendModels()
-        .then(orRes => {
-          if (orRes.enabled && orRes.models.length > 0) {
-            setColabHasOpenRouter(true);
-            setOpenRouterModels(orRes.models);
-          }
-        })
-        .catch(() => {});
     } catch (err) {
       console.error('Bootstrap failed:', err);
     }
@@ -623,7 +547,7 @@ export default function App() {
   };
 
   const prefetchConversation = useCallback((id: string) => {
-    if (id.startsWith('local-') || convCacheRef.current.has(id) || prefetchingIdsRef.current.has(id)) return;
+    if (convCacheRef.current.has(id) || prefetchingIdsRef.current.has(id)) return;
     prefetchingIdsRef.current.add(id);
     api
       .getConversation(id)
@@ -640,15 +564,6 @@ export default function App() {
     if (busy || activeConv?.id === id) return;
     const reqId = ++selectReqIdRef.current;
     pinnedToBottomRef.current = true;
-
-    if (id.startsWith('local-')) {
-      const local = convCacheRef.current.get(id) || loadLocalCloudConvs().find(c => c.id === id);
-      if (local) {
-        setActiveConv(local);
-        setSelectedModel(local.model || openRouterModels[0]?.id || settings.default_model);
-      }
-      return;
-    }
 
     const cached = convCacheRef.current.get(id);
     if (cached) {
@@ -685,31 +600,6 @@ export default function App() {
 
   const createNewChat = async (presetId = 'general') => {
     if (busy) return null;
-    if (!connected && openRouterViaEdge) {
-      const nowIso = new Date().toISOString();
-      const modelId = selectedModel.toLowerCase().startsWith('or:')
-        ? selectedModel
-        : openRouterModels[0]?.id || 'or:openrouter/free';
-      const localConv: ConversationDetail = {
-        id: `local-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
-        title: 'New Chat',
-        model: modelId,
-        preset_id: presetId,
-        system_prompt:
-          'You are FROM, a helpful, clear, and concise AI assistant. Format responses cleanly using Markdown and include runnable code examples when helpful.',
-        created_at: nowIso,
-        updated_at: nowIso,
-        messages: [],
-        documents: [],
-      };
-      const existing = loadLocalCloudConvs();
-      const nextAll = [localConv, ...existing];
-      saveLocalCloudConvs(nextAll);
-      convCacheRef.current.set(localConv.id, localConv);
-      setActiveConv(localConv);
-      setConversations(nextAll.map(toSummary));
-      return localConv;
-    }
     const res = await api.createConversation({
       title: 'New Chat',
       model: selectedModel || settings.default_model,
@@ -724,14 +614,6 @@ export default function App() {
     if (!activeConv || busy) return;
     const deletedId = activeConv.id;
     convCacheRef.current.delete(deletedId);
-    if (deletedId.startsWith('local-')) {
-      const remaining = loadLocalCloudConvs().filter(c => c.id !== deletedId);
-      saveLocalCloudConvs(remaining);
-      setConversations(remaining.map(toSummary));
-      setActiveConv(remaining[0] || null);
-      showToast('Conversation deleted');
-      return;
-    }
     await api.deleteConversation(deletedId);
     const remaining = await loadConversations();
     if (remaining.length > 0) {
@@ -747,15 +629,6 @@ export default function App() {
     const next = editingTitleValue.trim();
     setEditingTitleId(null);
     if (!next) return;
-    if (id.startsWith('local-')) {
-      const updated = loadLocalCloudConvs().map(c => (c.id === id ? { ...c, title: next } : c));
-      saveLocalCloudConvs(updated);
-      const match = updated.find(c => c.id === id);
-      if (match) convCacheRef.current.set(id, match);
-      setConversations(updated.map(toSummary));
-      if (activeConv?.id === id) setActiveConv(prev => (prev ? { ...prev, title: next } : prev));
-      return;
-    }
     await api.updateConversation(id, { title: next });
     if (activeConv?.id === id) {
       setActiveConv(prev => (prev ? { ...prev, title: next } : prev));
@@ -1061,175 +934,121 @@ export default function App() {
       }
     };
 
-    const isOrModel = activeModel.toLowerCase().startsWith('or:');
-    const useEdgeProxy =
-      isOrModel && openRouterViaEdge && (!connected || !colabHasOpenRouter || conv.id.startsWith('local-'));
-
-    const streamHandlers = {
-      onMeta: (meta: {
-        conversation_id: string;
-        user_message_id: string | null;
-        assistant_message_id: string;
-        title: string | null;
-        model: string;
-        effort: string;
-        tools?: Array<{ tool: string; query: string; ok: boolean; count?: number }>;
-      }) => {
-        realAsstId = meta.assistant_message_id;
-        setActiveConv(prev => {
-          if (!prev) return prev;
-          const nextDocs = (prev.documents || []).map(d =>
-            d.message_id === tempUserId && meta.user_message_id
-              ? { ...d, message_id: meta.user_message_id }
-              : d
-          );
-          return {
-            ...prev,
-            title: meta.title || prev.title,
-            documents: nextDocs,
-            messages: prev.messages.map(m => {
-              if (m.id === tempUserId && meta.user_message_id) return { ...m, id: meta.user_message_id };
-              if (m.id === tempAsstId) {
-                return { ...m, id: meta.assistant_message_id, tools_used: meta.tools || [] };
-              }
-              return m;
-            }),
-          };
-        });
-      },
-      onCompacted: (info: { summary: string; summarized_until_rowid: number; folded_count: number }) => {
-        setActiveConv(prev =>
-          prev
-            ? { ...prev, summary: info.summary, summarized_until_rowid: info.summarized_until_rowid }
-            : prev
-        );
-        showToast(`Compacted ${info.folded_count} earlier turns into memory`);
-      },
-      onThinking: (delta: string) => {
-        pendingThinking += delta;
-        scheduleStreamFlush();
-      },
-      onToken: (delta: string) => {
-        pendingContent += delta;
-        scheduleStreamFlush();
-      },
-      onFilesGenerated: (data: {
-        assistant_message_id: string;
-        files: GeneratedFileItem[];
-        clean_content: string;
-      }) => {
-        flushStreamBuffers();
-        setActiveConv(prev => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            messages: prev.messages.map(m =>
-              m.id === realAsstId
-                ? {
-                    ...m,
-                    content: data.clean_content || m.content,
-                    generated_files: [...(m.generated_files || []), ...data.files],
+    try {
+      await streamChat(
+        {
+          conversation_id: conv.id,
+          message: expandedMessage,
+          model: activeModel,
+          effort: activeEffort,
+          context_ids: [],
+          document_ids: stagedDocIds,
+          attachments: [],
+          regenerate,
+        },
+        {
+          onMeta: meta => {
+            realAsstId = meta.assistant_message_id;
+            setActiveConv(prev => {
+              if (!prev) return prev;
+              const nextDocs = (prev.documents || []).map(d =>
+                d.message_id === tempUserId && meta.user_message_id
+                  ? { ...d, message_id: meta.user_message_id }
+                  : d
+              );
+              return {
+                ...prev,
+                title: meta.title || prev.title,
+                documents: nextDocs,
+                messages: prev.messages.map(m => {
+                  if (m.id === tempUserId && meta.user_message_id) return { ...m, id: meta.user_message_id };
+                  if (m.id === tempAsstId) {
+                    return { ...m, id: meta.assistant_message_id, tools_used: meta.tools || [] };
                   }
-                : m
-            ),
-          };
-        });
-        showToast(`Generated ${data.files.map(f => f.filename).join(', ')}`);
-      },
-      onRefined: (data: { assistant_message_id: string; content: string }) => {
-        flushStreamBuffers();
-        setActiveConv(prev =>
-          prev
-            ? {
+                  return m;
+                }),
+              };
+            });
+          },
+          onCompacted: info => {
+            setActiveConv(prev =>
+              prev
+                ? { ...prev, summary: info.summary, summarized_until_rowid: info.summarized_until_rowid }
+                : prev
+            );
+            showToast(`Compacted ${info.folded_count} earlier turns into memory`);
+          },
+          onThinking: delta => {
+            pendingThinking += delta;
+            scheduleStreamFlush();
+          },
+          onToken: delta => {
+            pendingContent += delta;
+            scheduleStreamFlush();
+          },
+          onFilesGenerated: data => {
+            flushStreamBuffers();
+            setActiveConv(prev => {
+              if (!prev) return prev;
+              return {
                 ...prev,
                 messages: prev.messages.map(m =>
-                  m.id === realAsstId ? { ...m, content: data.content } : m
+                  m.id === realAsstId
+                    ? {
+                        ...m,
+                        content: data.clean_content || m.content,
+                        generated_files: [...(m.generated_files || []), ...data.files],
+                      }
+                    : m
                 ),
-              }
-            : prev
-        );
-        showToast('2-pass self-critique verified & hardened code');
-      },
-      onDone: (data: { assistant_message_id: string; metrics: ChatMessage['metrics'] }) => {
-        flushStreamBuffers();
-        if (!useEdgeProxy) setConnected(true);
-        setActiveConv(prev => {
-          if (!prev) return prev;
-          const nextConv: ConversationDetail = {
-            ...prev,
-            updated_at: new Date().toISOString(),
-            messages: prev.messages.map(m =>
-              m.id === realAsstId
-                ? { ...m, streaming: false, thinkingDone: true, metrics: data.metrics || m.metrics }
-                : m
-            ),
-          };
-          if (nextConv.id.startsWith('local-')) {
-            const others = loadLocalCloudConvs().filter(c => c.id !== nextConv.id);
-            const all = [nextConv, ...others];
-            saveLocalCloudConvs(all);
-            setConversations(all.map(toSummary));
-          }
-          return nextConv;
-        });
-      },
-      onError: (errMsg: string) => {
-        flushStreamBuffers();
-        setActiveConv(prev => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            messages: prev.messages.map(m =>
-              m.id === realAsstId ? { ...m, streaming: false, thinkingDone: true, error: errMsg } : m
-            ),
-          };
-        });
-      },
-    };
-
-    try {
-      if (useEdgeProxy) {
-        const priorMsgs = (conv.messages || [])
-          .filter(m => !m.streaming && m.content)
-          .slice(regenerate && conv.messages.at(-1)?.role === 'assistant' ? 0 : 0, regenerate && conv.messages.at(-1)?.role === 'assistant' ? -1 : undefined)
-          .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }));
-        const edgeMessages = regenerate
-          ? priorMsgs
-          : [...priorMsgs, { role: 'user' as const, content: displayUserContent }];
-        const edgeTitle =
-          conv.title === 'New Chat' && displayUserContent
-            ? displayUserContent.trim().replace(/\s+/g, ' ').slice(0, 48)
-            : null;
-        await streamOpenRouterEdge(
-          {
-            model: activeModel,
-            messages: edgeMessages,
-            temperature: parseFloat(settings.temperature) || 0.6,
-            effort: activeEffort,
-            conversation_id: conv.id,
-            user_message_id: tempUserId,
-            assistant_message_id: tempAsstId,
-            title: edgeTitle,
+              };
+            });
+            showToast(`Generated ${data.files.map(f => f.filename).join(', ')}`);
           },
-          streamHandlers,
-          controller.signal
-        );
-      } else {
-        await streamChat(
-          {
-            conversation_id: conv.id,
-            message: expandedMessage,
-            model: activeModel,
-            effort: activeEffort,
-            context_ids: [],
-            document_ids: stagedDocIds,
-            attachments: [],
-            regenerate,
+          onRefined: data => {
+            flushStreamBuffers();
+            setActiveConv(prev =>
+              prev
+                ? {
+                    ...prev,
+                    messages: prev.messages.map(m =>
+                      m.id === realAsstId ? { ...m, content: data.content } : m
+                    ),
+                  }
+                : prev
+            );
+            showToast('2-pass self-critique verified & hardened code');
           },
-          streamHandlers,
-          controller.signal
-        );
-      }
+          onDone: data => {
+            flushStreamBuffers();
+            setConnected(true);
+            setActiveConv(prev => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                messages: prev.messages.map(m =>
+                  m.id === realAsstId
+                    ? { ...m, streaming: false, thinkingDone: true, metrics: data.metrics || m.metrics }
+                    : m
+                ),
+              };
+            });
+          },
+          onError: errMsg => {
+            flushStreamBuffers();
+            setActiveConv(prev => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                messages: prev.messages.map(m =>
+                  m.id === realAsstId ? { ...m, streaming: false, thinkingDone: true, error: errMsg } : m
+                ),
+              };
+            });
+          },
+        },
+        controller.signal
+      );
     } catch (err) {
       flushStreamBuffers();
       if ((err as Error).name !== 'AbortError') {
@@ -1263,13 +1082,11 @@ export default function App() {
     } finally {
       setBusy(false);
       abortRef.current = null;
-      if (!conv.id.startsWith('local-') && connected) {
-        loadConversations().catch(() => {});
-        // Refresh memories gently after background extraction has a chance to save new facts
-        setTimeout(() => {
-          api.listMemories().then(res => setMemories(res.memories)).catch(() => {});
-        }, 3500);
-      }
+      loadConversations().catch(() => {});
+      // Refresh memories gently after background extraction has a chance to save new facts
+      setTimeout(() => {
+        api.listMemories().then(res => setMemories(res.memories)).catch(() => {});
+      }, 3500);
     }
   };
 
@@ -1403,36 +1220,25 @@ export default function App() {
 
   const promptBarModels = useMemo<PromptBarModel[]>(() => {
     const byName = new Map<string, PromptBarModel>();
-    if (connected) {
-      for (const liveName of availableModels) {
-        if (!liveName || isEmbeddingModel(liveName)) continue;
-        if (!byName.has(liveName)) {
-          byName.set(liveName, {
-            key: liveName,
-            name: formatShortModelName(liveName, openRouterModels),
-            tag: 'Live',
-          });
-        }
-      }
-    }
-    for (const orModel of openRouterModels) {
-      if (!byName.has(orModel.id)) {
-        byName.set(orModel.id, {
-          key: orModel.id,
-          name: orModel.name,
-          tag: orModel.tag || 'Cloud',
+    for (const liveName of availableModels) {
+      if (!liveName || isEmbeddingModel(liveName)) continue;
+      if (!byName.has(liveName)) {
+        byName.set(liveName, {
+          key: liveName,
+          name: formatShortModelName(liveName),
+          tag: connected ? 'Live' : '',
         });
       }
     }
     if (selectedModel && !isEmbeddingModel(selectedModel) && !byName.has(selectedModel)) {
       byName.set(selectedModel, {
         key: selectedModel,
-        name: formatShortModelName(selectedModel, openRouterModels),
+        name: formatShortModelName(selectedModel),
         tag: '',
       });
     }
     return Array.from(byName.values());
-  }, [availableModels, connected, openRouterModels, selectedModel]);
+  }, [availableModels, connected, selectedModel]);
 
   const promptBarSources = useMemo<PromptBarSource[]>(
     () => [
@@ -1586,7 +1392,7 @@ export default function App() {
             <div className="colab-status-card" style={{ cursor: 'default' }}>
               <span
                 className={`status-dot${
-                  recoveryPhase === 'connected' || cloudOnlyMode
+                  recoveryPhase === 'connected'
                     ? ' status-dot--ok'
                     : recoveryPhase === 'reconnecting' || recoveryPhase === 'checking' || recoveryPhase === 'verifying_model'
                       ? ' status-dot--pulse'
@@ -1595,7 +1401,7 @@ export default function App() {
               />
               <div className="status-meta">
                 <strong>
-                  {recoveryPhase === 'connected' || cloudOnlyMode
+                  {recoveryPhase === 'connected'
                     ? 'Online'
                     : recoveryPhase === 'verifying_model'
                       ? 'Warming up…'
@@ -1605,10 +1411,8 @@ export default function App() {
                 </strong>
                 <span>
                   {recoveryPhase === 'connected'
-                    ? `${formatShortModelName(selectedModel, openRouterModels)}${!selectedModel.toLowerCase().startsWith('or:') && latencyMs != null ? ` · ${latencyMs}ms` : ''}`
-                    : cloudOnlyMode
-                      ? formatShortModelName(selectedModel, openRouterModels)
-                      : recoveryNote}
+                    ? `${formatShortModelName(selectedModel)}${latencyMs != null ? ` · ${latencyMs}ms` : ''}`
+                    : recoveryNote}
                 </span>
               </div>
             </div>
@@ -1836,27 +1640,50 @@ export default function App() {
                             </Suspense>
                           ) : null}
 
-                          {/* Generated Downloadable Document Cards */}
+                          {/* Generated Inline Images & Downloadable Document Cards */}
                           {msg.generated_files && msg.generated_files.length > 0 ? (
                             <div className="generated-files-list">
-                              {msg.generated_files.map(gf => (
-                                <a
-                                  key={gf.id}
-                                  href={resolveApiUrl(gf.download_url)}
-                                  download={gf.filename}
-                                  className="generated-file-card"
-                                >
-                                  <span className="file-ext-badge">{gf.format.toUpperCase()}</span>
-                                  <div className="generated-file-info">
-                                    <strong>{gf.filename}</strong>
-                                    <span>{formatBytes(gf.size_bytes)} · Ready to download</span>
-                                  </div>
-                                  <span className="generated-file-dl">
-                                    <HugeiconsIcon icon={Download01Icon} size={15} strokeWidth={2} />
-                                    <span>Download</span>
-                                  </span>
-                                </a>
-                              ))}
+                              {msg.generated_files.map(gf => {
+                                const isImg = ['png', 'jpg', 'jpeg', 'webp'].includes(gf.format.toLowerCase());
+                                const dlHref = resolveApiUrl(gf.download_url);
+                                if (isImg) {
+                                  const inlineSrc = `${dlHref}${dlHref.includes('?') ? '&' : '?'}inline=1`;
+                                  return (
+                                    <div key={gf.id} className="generated-image-card">
+                                      <a href={inlineSrc} target="_blank" rel="noreferrer" className="generated-image-link">
+                                        <img src={inlineSrc} alt={gf.filename} loading="lazy" />
+                                      </a>
+                                      <div className="generated-image-bar">
+                                        <span>
+                                          {gf.filename} · {formatBytes(gf.size_bytes)}
+                                        </span>
+                                        <a href={dlHref} download={gf.filename} className="generated-file-dl">
+                                          <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={2} />
+                                          <span>Download PNG</span>
+                                        </a>
+                                      </div>
+                                    </div>
+                                  );
+                                }
+                                return (
+                                  <a
+                                    key={gf.id}
+                                    href={dlHref}
+                                    download={gf.filename}
+                                    className="generated-file-card"
+                                  >
+                                    <span className="file-ext-badge">{gf.format.toUpperCase()}</span>
+                                    <div className="generated-file-info">
+                                      <strong>{gf.filename}</strong>
+                                      <span>{formatBytes(gf.size_bytes)} · Ready to download</span>
+                                    </div>
+                                    <span className="generated-file-dl">
+                                      <HugeiconsIcon icon={Download01Icon} size={15} strokeWidth={2} />
+                                      <span>Download</span>
+                                    </span>
+                                  </a>
+                                );
+                              })}
                             </div>
                           ) : null}
 
