@@ -118,10 +118,10 @@ def ensure_backend(force_restart: bool = False) -> None:
         if cur_s.get("ollama_url") != "http://127.0.0.1:11434":
             patch["ollama_url"] = "http://127.0.0.1:11434"
         if str(cur_s.get("num_ctx", "")) == "32768":
-            patch["num_ctx"] = "16384"
+            patch["num_ctx"] = 16384
         if patch:
             log(f"Applying Colab T4 optimal settings: {patch}")
-            requests.post("http://127.0.0.1:8000/api/settings", json=patch, timeout=8)
+            requests.put("http://127.0.0.1:8000/api/settings", json=patch, timeout=8)
     except Exception as exc:
         log(f"Settings sync check skipped: {exc}")
 
