@@ -1395,14 +1395,28 @@ export default function App() {
         <section className="chat-scroll" ref={scrollAreaRef} onScroll={handleScroll}>
           {!activeConv || activeConv.messages.length === 0 ? null : (
             <div className="message-stream">
-              {activeConv.messages.map((msg, idx) => {
-                const isLast = idx === activeConv.messages.length - 1;
-                const isUser = msg.role === 'user';
-                const thinkingSteps = splitThinkingSteps(msg.thinking);
-                const isThinkingNow = Boolean(msg.streaming && !msg.thinkingDone && msg.thinking.length > 0);
-                const isWaitingFirstToken = Boolean(msg.streaming && !msg.content && !msg.thinking);
+              {(() => {
+                const otherExchanges = conversations
+                  .filter(c => c.id !== activeConv.id)
+                  .reduce((sum, c) => sum + Math.floor((c.message_count || 0) / 2), 0);
+                let assistantTurn = 0;
 
-                return (
+                return activeConv.messages.map((msg, idx) => {
+                  const isLast = idx === activeConv.messages.length - 1;
+                  const isUser = msg.role === 'user';
+                  if (!isUser) assistantTurn += 1;
+                  const globalTurn = otherExchanges + assistantTurn;
+                  const hasFileOutput = Boolean(msg.generated_files && msg.generated_files.length > 0);
+                  const showRating = Boolean(
+                    msg.content &&
+                      !msg.error &&
+                      ((msg.rating || 0) > 0 || (globalTurn >= 10 && globalTurn % 10 === 0))
+                  );
+                  const thinkingSteps = splitThinkingSteps(msg.thinking);
+                  const isThinkingNow = Boolean(msg.streaming && !msg.thinkingDone && msg.thinking.length > 0);
+                  const isWaitingFirstToken = Boolean(msg.streaming && !msg.content && !msg.thinking);
+
+                  return (
                   <article key={msg.id} className={`msg-row msg-row--${msg.role}`}>
                     {isUser ? (
                       <div className="user-turn-stack">
@@ -1586,7 +1600,7 @@ export default function App() {
                                   </button>
                                 ) : null}
 
-                                {msg.content ? (
+                                {msg.content && hasFileOutput ? (
                                   <div className="export-dropdown-wrap">
                                     <button
                                       type="button"
@@ -1625,7 +1639,7 @@ export default function App() {
                                 ) : null}
                               </div>
 
-                              {msg.content && !msg.error ? (
+                              {showRating ? (
                                 <div className="rating-slot" title="Rate this FROM response">
                                   <PeekRating
                                     value={msg.rating || 0}
@@ -1652,7 +1666,8 @@ export default function App() {
                     )}
                   </article>
                 );
-              })}
+              });
+              })()}
               <div ref={messagesEndRef} />
             </div>
           )}
