@@ -114,14 +114,44 @@ export const api = {
       summary: string;
       summarized_until_rowid: number;
     }>(`/api/conversations/${convId}/compact`, { method: 'POST' }),
-  uploadFiles: (
+  uploadFiles: async (
     convId: string,
     files: File[],
     onProgress?: (pct: number) => void
-  ): Promise<{ documents: UploadedDocument[]; errors: Array<{ filename: string; error: string }> }> =>
-    new Promise((resolve, reject) => {
+  ): Promise<{ documents: UploadedDocument[]; errors: Array<{ filename: string; error: string }> }> => {
+    // Client-side instant resize/compress for images (>150KB) so uploads over tunnels finish in <1s
+    const preparedFiles = await Promise.all(
+      files.map(async file => {
+        if (!file.type.startsWith('image/') || file.size < 150 * 1024) return file;
+        try {
+          const bitmap = await createImageBitmap(file);
+          const maxEdge = 1280;
+          const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+          const w = Math.max(1, Math.round(bitmap.width * scale));
+          const h = Math.max(1, Math.round(bitmap.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            bitmap.close();
+            return file;
+          }
+          ctx.drawImage(bitmap, 0, 0, w, h);
+          bitmap.close();
+          const blob = await new Promise<Blob | null>(res => canvas.toBlob(res, 'image/jpeg', 0.82));
+          if (!blob || blob.size >= file.size) return file;
+          const newName = file.name.replace(/\.(png|webp|bmp|tiff?)$/i, '.jpg');
+          return new File([blob], newName, { type: 'image/jpeg' });
+        } catch {
+          return file;
+        }
+      })
+    );
+
+    return new Promise((resolve, reject) => {
       const form = new FormData();
-      for (const f of files) form.append('files', f);
+      for (const f of preparedFiles) form.append('files', f);
       const xhr = new XMLHttpRequest();
       xhr.open('POST', resolveApiUrl(`/api/conversations/${convId}/files`));
       xhr.upload.onprogress = ev => {
@@ -148,7 +178,8 @@ export const api = {
       };
       xhr.onerror = () => reject(new Error('Network error while uploading files'));
       xhr.send(form);
-    }),
+    });
+  },
   getFilePreview: (docId: string) =>
     jsonFetch<{ document: UploadedDocument }>(`/api/files/${docId}`),
   deleteFile: (docId: string) =>

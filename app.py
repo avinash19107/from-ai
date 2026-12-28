@@ -26,6 +26,7 @@ from doc_generator import (
 )
 from document_engine import (
     chunk_sections,
+    ocr_base64_image,
     process_uploaded_bytes,
     select_document_context,
 )
@@ -1257,24 +1258,26 @@ async def upload_conversation_files(
         raw_name = uf.filename or "upload"
         try:
             data = await uf.read()
-            processed = process_uploaded_bytes(raw_name, uf.content_type, data)
+            processed = await asyncio.to_thread(process_uploaded_bytes, raw_name, uf.content_type, data)
             chunks = chunk_sections(processed.sections)
             total_tokens = sum(c["tokens"] for c in chunks)
             doc_id = str(uuid.uuid4())
             now = utc_now()
             preview = processed.full_text[:1800]
 
-            # Best-effort semantic embeddings via Ollama /api/embed (nomic-embed-text)
-            settings_now = get_all_settings()
-            ollama_url_now = normalize_ollama_url(settings_now.get("ollama_url", ""))
-            embed_model_now = settings_now.get("embed_model") or DEFAULT_EMBED_MODEL
+            # Only compute vector embeddings for larger multi-chunk text documents (>3 chunks).
+            # Skipping images & tiny files avoids slow nomic-embed-text VRAM swaps on single-GPU Colab T4!
             chunk_embs = None
-            if chunks and ollama_url_now:
-                chunk_embs = await embed_texts(
-                    ollama_url_now,
-                    [f"{c['location']}\n{c['content']}" for c in chunks[:64]],
-                    embed_model=embed_model_now,
-                )
+            if processed.file_kind != "image" and len(chunks) > 3:
+                settings_now = get_all_settings()
+                ollama_url_now = normalize_ollama_url(settings_now.get("ollama_url", ""))
+                embed_model_now = settings_now.get("embed_model") or DEFAULT_EMBED_MODEL
+                if ollama_url_now:
+                    chunk_embs = await embed_texts(
+                        ollama_url_now,
+                        [f"{c['location']}\n{c['content']}" for c in chunks[:64]],
+                        embed_model=embed_model_now,
+                    )
 
             with get_db() as conn:
                 conn.execute(
@@ -1780,6 +1783,15 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
     use_vision = False
     if doc_images_b64:
         use_vision = await model_supports_vision(ollama_url, active_model)
+        if not use_vision:
+            # Non-vision model (e.g. DeepSeek R1): run fast lazy OCR on the uploaded image(s)
+            ocr_parts = []
+            for idx_img, b64_img in enumerate(doc_images_b64[:4], start=1):
+                ocr_txt = await asyncio.to_thread(ocr_base64_image, b64_img)
+                if ocr_txt:
+                    ocr_parts.append(f"### Extracted Image {idx_img} Text (OCR)\n{ocr_txt}")
+            if ocr_parts:
+                doc_context_text = (doc_context_text + "\n\n" if doc_context_text else "") + "\n\n".join(ocr_parts)
     requested_file_fmt = detect_requested_output_format(latest_user_text)
     image_gen_prompt = None if (payload.document_ids or requested_file_fmt) else extract_image_prompt(latest_user_text)
 

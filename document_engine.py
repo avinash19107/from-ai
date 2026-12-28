@@ -449,46 +449,48 @@ def _extract_xls(file_path: Path) -> Tuple[List[ExtractedSection], Dict[str, Any
     return sections, meta, label, warnings
 
 
+def ocr_base64_image(b64_data: str) -> str:
+    """Runs fast on-demand OCR on an already-resized base64 image (used only when chatting with non-vision models)."""
+    try:
+        from PIL import Image
+
+        raw = base64.b64decode(b64_data)
+        with Image.open(io.BytesIO(raw)) as img:
+            gray = img.convert("L")
+            gray.thumbnail((1024, 1024))
+            text, _ = _ocr_pil_image(gray)
+            return text or ""
+    except Exception:
+        return ""
+
+
 def _extract_image(file_path: Path) -> Tuple[List[ExtractedSection], Dict[str, Any], str, str, bool, List[str]]:
     from PIL import Image
 
     warnings: List[str] = []
     try:
         with Image.open(str(file_path)) as img:
-            img.verify()
-        with Image.open(str(file_path)) as img:
             width, height = img.size
             fmt = img.format or file_path.suffix.lstrip(".").upper()
             rgb = img.convert("RGB")
 
-            # Prepare vision-friendly resized JPEG base64 (max 1280px edge)
-            vision_img = rgb.copy()
-            vision_img.thumbnail((1280, 1280))
+            # Prepare vision-friendly resized JPEG base64 (max 1280px edge) — fast single pass, no slow CPU OCR blocking upload
+            rgb.thumbnail((1280, 1280))
             buf = io.BytesIO()
-            vision_img.save(buf, format="JPEG", quality=86)
+            rgb.save(buf, format="JPEG", quality=84)
             b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-
-            ocr_text, ocr_warn = _ocr_pil_image(rgb)
-            ocr_used = bool(ocr_text)
-            if ocr_warn:
-                warnings.append(ocr_warn)
     except Exception as exc:
         raise ValueError(f"Invalid or corrupted image file: {exc}") from exc
 
-    sections: List[ExtractedSection] = []
-    if ocr_text:
-        sections.append(ExtractedSection(location="Image OCR Text", content=ocr_text))
-    else:
-        sections.append(
-            ExtractedSection(
-                location="Image",
-                content=f"[Uploaded image: {file_path.name} ({width}×{height} {fmt}). Available for vision analysis.]",
-            )
+    sections = [
+        ExtractedSection(
+            location="Image",
+            content=f"[Uploaded image: {file_path.name} ({width}×{height} {fmt}). Available for vision analysis.]",
         )
-
+    ]
     meta = {"width": width, "height": height, "format": fmt}
-    label = f"Image {width}×{height}" + (" · OCR" if ocr_used else " · Vision")
-    return sections, meta, label, b64, ocr_used, warnings
+    label = f"Image {width}×{height}"
+    return sections, meta, label, b64, False, warnings
 
 
 def _extract_text_like(file_path: Path, ext: str) -> Tuple[List[ExtractedSection], Dict[str, Any], str, List[str]]:
