@@ -1,0 +1,1834 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HugeiconsIcon } from '@hugeicons/react';
+import {
+  Attachment01Icon,
+  Cancel01Icon,
+  Copy01Icon,
+  Delete02Icon,
+  Download01Icon,
+  Edit02Icon,
+  File02Icon,
+  Menu01Icon,
+  PlusSignIcon,
+  RefreshIcon,
+  Search01Icon,
+  Settings02Icon,
+  Tick02Icon,
+} from '@hugeicons/core-free-icons';
+
+import ContextMeter, { type ContextItem } from './components/reactbits/ContextMeter';
+import SignalOrb from './components/reactbits/SignalOrb';
+import LatticeLoader from './components/reactbits/LatticeLoader';
+import HoldButton from './components/reactbits/HoldButton';
+import PromptBar, {
+  type PromptBarCommand,
+  type PromptBarModel,
+  type PromptBarSendDetail,
+  type PromptBarSource,
+} from './components/reactbits/PromptBar';
+import PeekRating from './components/reactbits/PeekRating';
+import ThoughtLine from './components/reactbits/ThoughtLine';
+
+import MarkdownView from './components/MarkdownView';
+import GargantuaBackground from './components/GargantuaBackground';
+import { parseSavedModels, SettingsModal } from './components/Modals';
+import { api, streamChat } from './api';
+import {
+  fetchGitHubEndpoint,
+  getApiBase,
+  isLocalHost,
+  loadCloudSyncConfig,
+  probeBackendHealth,
+  resolveApiUrl,
+  setApiBase,
+  type CloudSyncConfig,
+  type RecoveryPhase,
+} from './colabMonitor';
+import type {
+  AppSettings,
+  ChatMessage,
+  ConversationDetail,
+  ConversationSummary,
+  GeneratedFileItem,
+  MemoryItem,
+  Preset,
+  UploadedDocument,
+} from './types';
+
+const DEFAULT_SETTINGS: AppSettings = {
+  ollama_url: 'http://127.0.0.1:11434',
+  default_model: 'qwen3.5:9b-q4_K_M',
+  temperature: '0.6',
+  top_p: '0.9',
+  num_ctx: '32768',
+  think_mode: 'auto',
+};
+
+const PROMPT_COMMANDS: PromptBarCommand[] = [
+  { key: 'web', name: '/web', description: 'Live DuckDuckGo web search for current info' },
+  { key: 'cve', name: '/cve', description: 'Lookup real CVE details & CVSS score on NVD NIST' },
+  { key: 'ip', name: '/ip', description: 'Validate IPv4/IPv6/CIDR via Python ipaddress' },
+  { key: 'calc', name: '/calc', description: 'Exact Python math evaluation' },
+  { key: 'verify', name: '/verify', description: '2-pass security & code critique loop' },
+  { key: 'json', name: '/json', description: 'Force grammar-constrained strict JSON output' },
+  { key: 'remember', name: '/remember', description: 'Save a persistent fact across all future chats' },
+  { key: 'compact', name: '/compact', description: 'Summarize earlier turns now to free context space' },
+  { key: 'fix-ip', name: '/fix-ip', description: 'Enforce ipaddress.ip_address() validation + tests' },
+  { key: 'audit', name: '/audit', description: 'Security & edge-case audit on pasted or attached code' },
+];
+
+const EFFORT_LEVELS = ['Low', 'Medium', 'High', 'Extra', 'Max'];
+
+const UNIVERSAL_ACCEPT =
+  '.pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.txt,.md,.csv,.json,.xml,.html,.htm,.log,.yaml,.yml,.ini,.conf,.py,.c,.cpp,.cc,.cxx,.h,.hpp,.java,.js,.jsx,.ts,.tsx,.css,.sql,.sh,.ps1,.bat,.png,.jpg,.jpeg,.webp';
+
+const EXPORT_FORMATS: Array<{ key: string; label: string }> = [
+  { key: 'pdf', label: 'PDF (.pdf)' },
+  { key: 'docx', label: 'Word (.docx)' },
+  { key: 'pptx', label: 'PowerPoint (.pptx)' },
+  { key: 'xlsx', label: 'Excel (.xlsx)' },
+  { key: 'md', label: 'Markdown (.md)' },
+  { key: 'txt', label: 'Text (.txt)' },
+];
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatShortModelName(raw: string): string {
+  const base = raw.split(':')[0].trim();
+  const known: Record<string, string> = {
+    'qwen3.5': 'Qwen 3.5',
+    qwen3: 'Qwen 3',
+    'qwen2.5': 'Qwen 2.5',
+    'qwen2.5-coder': 'Qwen 2.5 Coder',
+    'deepseek-r1': 'DeepSeek R1',
+    'llama3.1': 'Llama 3.1',
+    'llama3.2': 'Llama 3.2',
+    llama3: 'Llama 3',
+    gemma3: 'Gemma 3',
+    gemma2: 'Gemma 2',
+    phi4: 'Phi 4',
+    mistral: 'Mistral',
+  };
+  const lower = base.toLowerCase();
+  if (known[lower]) return known[lower];
+  return base
+    .replace(/([a-zA-Z])(\d)/g, '$1 $2')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, ch => ch.toUpperCase());
+}
+
+function estimateTokens(text: string): number {
+  if (!text) return 0;
+  return Math.max(1, Math.ceil(text.length / 3.8));
+}
+
+function splitThinkingSteps(raw: string): string[] {
+  const cleaned = raw.trim();
+  if (!cleaned) return [];
+  const paragraphs = cleaned
+    .split(/\n{2,}|\n(?=[-*•\d]+[\.)]\s)/)
+    .map(p => p.trim().replace(/\s+/g, ' '))
+    .filter(Boolean);
+  if (paragraphs.length > 0) return paragraphs.slice(-14);
+  return [cleaned];
+}
+
+function expandSlashCommand(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('/fix-ip')) {
+    const rest = trimmed.slice(7).trim();
+    return (
+      'Refactor the code to validate every IP address strictly using Python\'s `ipaddress.ip_address()` module ' +
+      '(rejecting strings like `NOT_AN_IP` and `999.999.999.999`) and include unit tests.' +
+      (rest ? `\n\n${rest}` : '')
+    );
+  }
+  if (trimmed.startsWith('/audit')) {
+    const rest = trimmed.slice(6).trim();
+    return (
+      'Perform a thorough cybersecurity and bug audit on the code below. Identify validation gaps, edge cases, ' +
+      'and provide a hardened fix with failing/passing tests.' +
+      (rest ? `\n\n${rest}` : '')
+    );
+  }
+  if (trimmed.startsWith('/analyze-log')) {
+    const rest = trimmed.slice(12).trim();
+    return (
+      'Analyze the SSH authentication log below: validate IP addresses, count failed attempts per valid IP, ' +
+      'flag brute-force suspects, and format an `ssh_alerts.txt` summary.' +
+      (rest ? `\n\n${rest}` : '')
+    );
+  }
+  if (trimmed.startsWith('/tests')) {
+    const rest = trimmed.slice(6).trim();
+    return (
+      'Write thorough Python unit tests covering normal cases, boundary thresholds, invalid IPs, and malformed log lines.' +
+      (rest ? `\n\n${rest}` : '')
+    );
+  }
+  if (trimmed.startsWith('/summarize')) {
+    const rest = trimmed.slice(10).trim();
+    return 'Provide a concise structured summary of our conversation so far, including key code fixes and next steps.' + (rest ? `\n\n${rest}` : '');
+  }
+  return trimmed;
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [presets, setPresets] = useState<Preset[]>([]);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [activeConv, setActiveConv] = useState<ConversationDetail | null>(null);
+  const [availableModels, setAvailableModels] = useState<string[]>([DEFAULT_SETTINGS.default_model]);
+  const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_SETTINGS.default_model);
+  const [effort, setEffort] = useState<string>('High');
+
+  const [connected, setConnected] = useState<boolean>(false);
+  const [recoveryPhase, setRecoveryPhase] = useState<RecoveryPhase>('checking');
+  const [recoveryNote, setRecoveryNote] = useState<string>('Checking Colab runtime…');
+  const [cloudConfig, setCloudConfig] = useState<CloudSyncConfig>(() => loadCloudSyncConfig());
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  const [connectionError, setConnectionError] = useState<string>('');
+  const connectedRef = useRef<boolean>(false);
+  const bootstrappedRef = useRef<boolean>(false);
+  const openedColabForOutageRef = useRef<boolean>(false);
+  const retryAttemptsRef = useRef<number>(0);
+
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [settingsTab, setSettingsTab] = useState<'connection' | 'memory' | 'lab' | 'models' | 'colab'>('connection');
+  const [memories, setMemories] = useState<MemoryItem[]>([]);
+  const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
+  const [editingTitleValue, setEditingTitleValue] = useState<string>('');
+
+  const [uploadingState, setUploadingState] = useState<{ count: number; progress: number; names: string[] } | null>(null);
+  const [draggingFiles, setDraggingFiles] = useState<boolean>(false);
+  const [previewDoc, setPreviewDoc] = useState<UploadedDocument | null>(null);
+  const [exportMenuMsgId, setExportMenuMsgId] = useState<string | null>(null);
+  const [exportingMsgId, setExportingMsgId] = useState<string | null>(null);
+  const [busy, setBusy] = useState<boolean>(false);
+  const [isDictating, setIsDictating] = useState<boolean>(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef<number>(0);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const scrollAreaRef = useRef<HTMLDivElement>(null);
+  const pinnedToBottomRef = useRef<boolean>(true);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast(curr => (curr === msg ? null : curr));
+    }, 2600);
+  }, []);
+
+  const refreshModels = useCallback(async () => {
+    try {
+      const res = await api.listModels();
+      setConnected(res.connected);
+      setLatencyMs(res.latency_ms ?? null);
+      setConnectionError(res.error || '');
+      if (res.models.length > 0) {
+        setAvailableModels(res.models);
+      }
+    } catch (err) {
+      setConnected(false);
+      setConnectionError(err instanceof Error ? err.message : 'Unable to reach backend');
+    }
+  }, []);
+
+  const loadConversations = useCallback(async () => {
+    const res = await api.listConversations();
+    setConversations(res.conversations);
+    return res.conversations;
+  }, []);
+
+  const bootstrapFromBackend = useCallback(async () => {
+    try {
+      const [presetsRes, settingsRes, convRes, memRes] = await Promise.all([
+        api.getPresets(),
+        api.getSettings(),
+        api.listConversations(),
+        api.listMemories().catch(() => ({ memories: [] })),
+      ]);
+      setPresets(presetsRes.presets);
+      setSettings(settingsRes.settings);
+      setMemories(memRes.memories);
+      setSelectedModel(prev => prev || settingsRes.settings.default_model || DEFAULT_SETTINGS.default_model);
+      setConversations(convRes.conversations);
+      setActiveConv(curr => {
+        if (curr) return curr; // Preserve active conversation across reconnections!
+        return curr;
+      });
+      if (convRes.conversations.length > 0) {
+        setActiveConv(curr => {
+          if (curr) return curr;
+          api.getConversation(convRes.conversations[0].id).then(detail => {
+            setActiveConv(latest => latest || detail.conversation);
+          }).catch(() => {});
+          return curr;
+        });
+      }
+    } catch (err) {
+      console.error('Bootstrap failed:', err);
+    }
+  }, []);
+
+  const verifyAndSyncEndpoint = useCallback(
+    async (cfg: CloudSyncConfig, isRetry = false): Promise<boolean> => {
+      const localMode = isLocalHost() && !cfg.manualBackendUrl;
+      const alreadyConnected = connectedRef.current;
+
+      // Silent fast-path health check when already connected (no UI flicker!)
+      if (isRetry && alreadyConnected) {
+        const currentBase = getApiBase();
+        const fastReport = await probeBackendHealth(currentBase, 6000);
+        if (fastReport.ok) {
+          setLatencyMs(fastReport.latency_ms ?? null);
+          setConnectionError('');
+          if (fastReport.models.length > 0) setAvailableModels(fastReport.models);
+          return true;
+        }
+        // Fast check failed — fall through to full GitHub sync & recovery
+        connectedRef.current = false;
+        setConnected(false);
+      }
+
+      if (isRetry) {
+        setRecoveryPhase('reconnecting');
+        setRecoveryNote('Searching for updated Colab URL…');
+      } else {
+        setRecoveryPhase('checking');
+        setRecoveryNote('Checking Colab runtime…');
+      }
+
+      const candidates: string[] = [];
+      if (localMode) candidates.push('');
+      if (cfg.manualBackendUrl) candidates.push(cfg.manualBackendUrl);
+
+      // Always check GitHub colab_endpoint.json when repo is configured (especially on Vercel or retry!)
+      if (cfg.githubRepo) {
+        const ep = await fetchGitHubEndpoint(cfg.githubRepo, cfg.githubBranch);
+        if (ep?.backend_url && !candidates.includes(ep.backend_url)) {
+          candidates.unshift(ep.backend_url);
+        }
+      }
+      if (!localMode && !candidates.length) {
+        connectedRef.current = false;
+        setConnected(false);
+        setRecoveryPhase('offline');
+        setRecoveryNote('Configure GitHub Repo in Settings');
+        return false;
+      }
+
+      for (const base of candidates) {
+        const report = await probeBackendHealth(base, 7000);
+        if (report.backend === 'ok' && report.ollama_connected && !report.model_ready) {
+          setApiBase(base);
+          connectedRef.current = false;
+          setConnected(false);
+          setRecoveryPhase('verifying_model');
+          setRecoveryNote(`Waiting for ${report.default_model || 'model'} to load…`);
+          return false;
+        }
+        if (report.ok) {
+          const wasOffline = !connectedRef.current;
+          setApiBase(base);
+          connectedRef.current = true;
+          setConnected(true);
+          setRecoveryPhase('connected');
+          setLatencyMs(report.latency_ms ?? null);
+          setConnectionError('');
+          setRecoveryNote('Colab Connected');
+          if (report.models.length > 0) setAvailableModels(report.models);
+          retryAttemptsRef.current = 0;
+          openedColabForOutageRef.current = false;
+          if (!bootstrappedRef.current || wasOffline) {
+            bootstrappedRef.current = true;
+            await bootstrapFromBackend();
+          }
+          if (wasOffline && isRetry) {
+            showToast('Reconnected to Google Colab!');
+          }
+          return true;
+        }
+        if (report.backend === 'ok') {
+          // Local backend reachable even if Colab Ollama is offline -> still load local chats once!
+          setApiBase(base);
+          if (!bootstrappedRef.current) {
+            bootstrappedRef.current = true;
+            await bootstrapFromBackend();
+          }
+          setConnectionError(report.error || 'Ollama not reachable');
+        }
+      }
+
+      // Connection failed
+      retryAttemptsRef.current += 1;
+      connectedRef.current = false;
+      setConnected(false);
+      if (retryAttemptsRef.current < 3) {
+        setRecoveryPhase('reconnecting');
+        setRecoveryNote(`Reconnecting (attempt ${retryAttemptsRef.current}/3)…`);
+      } else {
+        setRecoveryPhase('offline');
+        setRecoveryNote('Colab offline — start runtime');
+        if (
+          cfg.autoOpenColab &&
+          cfg.colabNotebookUrl &&
+          !openedColabForOutageRef.current &&
+          isRetry
+        ) {
+          openedColabForOutageRef.current = true;
+          showToast('Colab runtime shut down — opening notebook to restart');
+          window.open(cfg.colabNotebookUrl, '_blank', 'noopener,noreferrer');
+        }
+      }
+      return false;
+    },
+    [bootstrapFromBackend, showToast]
+  );
+
+  // Automatic startup check + background monitoring & exponential backoff recovery loop
+  useEffect(() => {
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const tick = async (isRetry: boolean) => {
+      if (cancelled) return;
+      if (document.hidden && isRetry) {
+        timerId = window.setTimeout(() => tick(true), 15000);
+        return;
+      }
+      const ok = await verifyAndSyncEndpoint(cloudConfig, isRetry);
+      if (cancelled) return;
+      const delayMs = ok
+        ? 20000
+        : Math.min(20000, 5000 * Math.max(1, retryAttemptsRef.current));
+      timerId = window.setTimeout(() => tick(true), delayMs);
+    };
+
+    tick(false);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [cloudConfig, verifyAndSyncEndpoint]);
+
+  // Smart auto-scroll when streaming
+  useEffect(() => {
+    if (pinnedToBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [activeConv?.messages]);
+
+  const handleScroll = () => {
+    const el = scrollAreaRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    pinnedToBottomRef.current = distance < 120;
+  };
+
+  const selectConversation = async (id: string) => {
+    if (busy) return;
+    const detail = await api.getConversation(id);
+    setActiveConv(detail.conversation);
+    setSelectedModel(detail.conversation.model || settings.default_model);
+    pinnedToBottomRef.current = true;
+  };
+
+  const createNewChat = async (presetId = 'cybersec-coder') => {
+    if (busy) return null;
+    const res = await api.createConversation({
+      title: 'New Chat',
+      model: selectedModel || settings.default_model,
+      preset_id: presetId,
+    });
+    setActiveConv(res.conversation);
+    await loadConversations();
+    return res.conversation;
+  };
+
+  const handleDeleteActive = async () => {
+    if (!activeConv || busy) return;
+    const deletedId = activeConv.id;
+    await api.deleteConversation(deletedId);
+    const remaining = await loadConversations();
+    if (remaining.length > 0) {
+      const next = await api.getConversation(remaining[0].id);
+      setActiveConv(next.conversation);
+    } else {
+      setActiveConv(null);
+    }
+    showToast('Conversation deleted');
+  };
+
+  const handleRenameSubmit = async (id: string) => {
+    const next = editingTitleValue.trim();
+    setEditingTitleId(null);
+    if (!next) return;
+    await api.updateConversation(id, { title: next });
+    if (activeConv?.id === id) {
+      setActiveConv(prev => (prev ? { ...prev, title: next } : prev));
+    }
+    await loadConversations();
+  };
+
+  const uploadFilesToConversation = useCallback(
+    async (files: File[]) => {
+      if (!files.length) return;
+      let conv = activeConv;
+      if (!conv) {
+        conv = await createNewChat('general');
+        if (!conv) return;
+      }
+      setUploadingState({ count: files.length, progress: 8, names: files.map(f => f.name) });
+      try {
+        const res = await api.uploadFiles(conv.id, files, pct => {
+          setUploadingState(prev => (prev ? { ...prev, progress: pct } : prev));
+        });
+        if (res.documents.length > 0) {
+          setActiveConv(prev =>
+            prev
+              ? { ...prev, documents: [...(prev.documents || []), ...res.documents] }
+              : prev
+          );
+          const warnCount = res.documents.reduce((sum, d) => sum + (d.warnings?.length || 0), 0);
+          showToast(
+            `Uploaded ${res.documents.length} file${res.documents.length === 1 ? '' : 's'}` +
+              (warnCount ? ' (check preview for notes)' : '')
+          );
+        }
+        if (res.errors?.length) {
+          showToast(`Upload error: ${res.errors[0].filename} — ${res.errors[0].error}`);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'File upload failed');
+      } finally {
+        setUploadingState(null);
+      }
+    },
+    [activeConv, showToast]
+  );
+
+  const handleAttachFiles = () => {
+    fileInputRef.current?.click();
+    return [];
+  };
+
+  const onFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!files.length) return;
+    await uploadFilesToConversation(files);
+  };
+
+  const handleRemoveDocument = async (docId: string) => {
+    try {
+      await api.deleteFile(docId);
+      setActiveConv(prev =>
+        prev ? { ...prev, documents: (prev.documents || []).filter(d => d.id !== docId) } : prev
+      );
+      if (previewDoc?.id === docId) setPreviewDoc(null);
+      showToast('File removed');
+    } catch {
+      showToast('Could not remove file');
+    }
+  };
+
+  const handleOpenPreview = async (doc: UploadedDocument) => {
+    setPreviewDoc(doc);
+    try {
+      const full = await api.getFilePreview(doc.id);
+      setPreviewDoc(full.document);
+    } catch {
+      /* keep summary preview */
+    }
+  };
+
+  const handleExportMessageAsDoc = async (msg: ChatMessage, fmt: string) => {
+    setExportMenuMsgId(null);
+    setExportingMsgId(msg.id);
+    try {
+      const res = await api.generateDocument({
+        conversation_id: activeConv?.id,
+        message_id: msg.id.startsWith('temp-') ? undefined : msg.id,
+        format: fmt,
+        title: activeConv?.title || 'FROM Document',
+        filename: (activeConv?.title || 'from_document').replace(/[^a-z0-9-_]+/gi, '_').toLowerCase(),
+        markdown: msg.content,
+      });
+      setActiveConv(prev =>
+        prev
+          ? {
+              ...prev,
+              messages: prev.messages.map(m =>
+                m.id === msg.id
+                  ? { ...m, generated_files: [...(m.generated_files || []), res.file] }
+                  : m
+              ),
+            }
+          : prev
+      );
+      // Trigger direct browser download cleanly across browsers (supports remote Vercel backend)
+      const a = document.createElement('a');
+      a.href = resolveApiUrl(res.file.download_url);
+      a.download = res.file.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast(`Downloaded ${res.file.filename}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Export failed');
+    } finally {
+      setExportingMsgId(null);
+    }
+  };
+
+  const handleDictate = () =>
+    new Promise<string>(resolve => {
+      const w = window as unknown as {
+        SpeechRecognition?: new () => {
+          lang: string;
+          interimResults: boolean;
+          maxAlternatives: number;
+          onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+          onerror: (() => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+        };
+        webkitSpeechRecognition?: new () => {
+          lang: string;
+          interimResults: boolean;
+          maxAlternatives: number;
+          onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+          onerror: (() => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+        };
+      };
+      const SpeechRec = w.SpeechRecognition || w.webkitSpeechRecognition;
+      if (!SpeechRec) {
+        showToast('Voice dictation requires Chrome or Edge');
+        resolve('');
+        return;
+      }
+      setIsDictating(true);
+      const rec = new SpeechRec();
+      rec.lang = 'en-US';
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      let transcript = '';
+      rec.onresult = ev => {
+        transcript = ev.results?.[0]?.[0]?.transcript || '';
+      };
+      rec.onerror = () => {
+        setIsDictating(false);
+        resolve('');
+      };
+      rec.onend = () => {
+        setIsDictating(false);
+        resolve(transcript);
+      };
+      try {
+        rec.start();
+      } catch {
+        setIsDictating(false);
+        resolve('');
+      }
+    });
+
+  const runStream = async ({
+    rawText,
+    modelOverride,
+    effortOverride,
+    regenerate = false,
+  }: {
+    rawText: string;
+    modelOverride?: string;
+    effortOverride?: string;
+    regenerate?: boolean;
+  }) => {
+    if (busy) return;
+    let conv = activeConv;
+    if (!conv) {
+      conv = await createNewChat('general');
+      if (!conv) return;
+    }
+
+    const activeModel = modelOverride || selectedModel || settings.default_model;
+    const activeEffort = effortOverride || effort;
+    const expandedMessage = regenerate ? '' : expandSlashCommand(rawText);
+
+    // Grab currently staged (unsent) files so they move INTO this user message bubble just like ChatGPT!
+    const stagedDocs = regenerate
+      ? []
+      : (conv.documents || []).filter(d => !d.message_id);
+    const stagedDocIds = stagedDocs.map(d => d.id);
+
+    const tempUserId = `temp-user-${Date.now()}`;
+    const tempAsstId = `temp-asst-${Date.now()}`;
+    const nowIso = new Date().toISOString();
+
+    const displayUserContent = regenerate
+      ? ''
+      : expandedMessage || (stagedDocs.length > 0 ? 'Analyze the attached file(s).' : '');
+
+    setActiveConv(prev => {
+      if (!prev) return prev;
+      let baseMessages = prev.messages;
+      if (regenerate && baseMessages.length > 0 && baseMessages[baseMessages.length - 1].role === 'assistant') {
+        baseMessages = baseMessages.slice(0, -1);
+      }
+      // Mark staged docs as belonging to this sent user message so they clear from the composer immediately!
+      const updatedDocs = (prev.documents || []).map(d =>
+        stagedDocIds.includes(d.id) ? { ...d, message_id: tempUserId } : d
+      );
+      const appended: ChatMessage[] = regenerate
+        ? [
+            {
+              id: tempAsstId,
+              conversation_id: prev.id,
+              role: 'assistant',
+              content: '',
+              thinking: '',
+              metrics: { model: activeModel, effort: activeEffort },
+              rating: 0,
+              created_at: nowIso,
+              streaming: true,
+              thinkingDone: false,
+            },
+          ]
+        : [
+            {
+              id: tempUserId,
+              conversation_id: prev.id,
+              role: 'user',
+              content: displayUserContent,
+              thinking: '',
+              metrics: {},
+              rating: 0,
+              created_at: nowIso,
+              documents: stagedDocs,
+            },
+            {
+              id: tempAsstId,
+              conversation_id: prev.id,
+              role: 'assistant',
+              content: '',
+              thinking: '',
+              metrics: { model: activeModel, effort: activeEffort },
+              rating: 0,
+              created_at: nowIso,
+              streaming: true,
+              thinkingDone: false,
+            },
+          ];
+      return { ...prev, model: activeModel, documents: updatedDocs, messages: [...baseMessages, ...appended] };
+    });
+
+    pinnedToBottomRef.current = true;
+    setBusy(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    let realAsstId = tempAsstId;
+    try {
+      await streamChat(
+        {
+          conversation_id: conv.id,
+          message: expandedMessage,
+          model: activeModel,
+          effort: activeEffort,
+          context_ids: [],
+          document_ids: stagedDocIds,
+          attachments: [],
+          regenerate,
+        },
+        {
+          onMeta: meta => {
+            realAsstId = meta.assistant_message_id;
+            setActiveConv(prev => {
+              if (!prev) return prev;
+              const nextDocs = (prev.documents || []).map(d =>
+                d.message_id === tempUserId && meta.user_message_id
+                  ? { ...d, message_id: meta.user_message_id }
+                  : d
+              );
+              return {
+                ...prev,
+                title: meta.title || prev.title,
+                documents: nextDocs,
+                messages: prev.messages.map(m => {
+                  if (m.id === tempUserId && meta.user_message_id) return { ...m, id: meta.user_message_id };
+                  if (m.id === tempAsstId) {
+                    return { ...m, id: meta.assistant_message_id, tools_used: meta.tools || [] };
+                  }
+                  return m;
+                }),
+              };
+            });
+          },
+          onCompacted: info => {
+            setActiveConv(prev =>
+              prev
+                ? { ...prev, summary: info.summary, summarized_until_rowid: info.summarized_until_rowid }
+                : prev
+            );
+            showToast(`Compacted ${info.folded_count} earlier turns into memory`);
+          },
+          onThinking: delta => {
+            setActiveConv(prev => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                messages: prev.messages.map(m =>
+                  m.id === realAsstId ? { ...m, thinking: m.thinking + delta, thinkingDone: false } : m
+                ),
+              };
+            });
+          },
+          onToken: delta => {
+            setActiveConv(prev => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                messages: prev.messages.map(m =>
+                  m.id === realAsstId ? { ...m, content: m.content + delta, thinkingDone: true } : m
+                ),
+              };
+            });
+          },
+          onFilesGenerated: data => {
+            setActiveConv(prev => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                messages: prev.messages.map(m =>
+                  m.id === realAsstId
+                    ? {
+                        ...m,
+                        content: data.clean_content || m.content,
+                        generated_files: [...(m.generated_files || []), ...data.files],
+                      }
+                    : m
+                ),
+              };
+            });
+            showToast(`Generated ${data.files.map(f => f.filename).join(', ')}`);
+          },
+          onRefined: data => {
+            setActiveConv(prev =>
+              prev
+                ? {
+                    ...prev,
+                    messages: prev.messages.map(m =>
+                      m.id === realAsstId ? { ...m, content: data.content } : m
+                    ),
+                  }
+                : prev
+            );
+            showToast('2-pass self-critique verified & hardened code');
+          },
+          onDone: data => {
+            setConnected(true);
+            setActiveConv(prev => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                messages: prev.messages.map(m =>
+                  m.id === realAsstId
+                    ? { ...m, streaming: false, thinkingDone: true, metrics: data.metrics || m.metrics }
+                    : m
+                ),
+              };
+            });
+          },
+          onError: errMsg => {
+            setActiveConv(prev => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                messages: prev.messages.map(m =>
+                  m.id === realAsstId ? { ...m, streaming: false, thinkingDone: true, error: errMsg } : m
+                ),
+              };
+            });
+          },
+        },
+        controller.signal
+      );
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        setActiveConv(prev => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map(m =>
+              m.id === realAsstId
+                ? {
+                    ...m,
+                    streaming: false,
+                    thinkingDone: true,
+                    error: err instanceof Error ? err.message : String(err),
+                  }
+                : m
+            ),
+          };
+        });
+      } else {
+        setActiveConv(prev => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map(m =>
+              m.id === realAsstId ? { ...m, streaming: false, thinkingDone: true } : m
+            ),
+          };
+        });
+      }
+    } finally {
+      setBusy(false);
+      abortRef.current = null;
+      await loadConversations();
+      // Refresh memories gently after background extraction has a chance to save new facts
+      setTimeout(() => {
+        api.listMemories().then(res => setMemories(res.memories)).catch(() => {});
+      }, 3500);
+    }
+  };
+
+  const handlePromptSend = async (text: string, detail: PromptBarSendDetail) => {
+    const trimmed = text.trim();
+    if (trimmed.startsWith('/remember')) {
+      const fact = trimmed.slice(9).trim();
+      if (!fact) {
+        showToast('Usage: /remember <fact to remember>');
+        return;
+      }
+      try {
+        const res = await api.createMemory({ content: fact, category: 'general' });
+        setMemories(prev => [res.memory, ...prev]);
+        showToast('Saved to cross-chat memory');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Already remembered');
+      }
+      return;
+    }
+
+    if (trimmed === '/compact') {
+      if (!activeConv) {
+        showToast('No active conversation to compact');
+        return;
+      }
+      showToast('Compacting earlier context…');
+      try {
+        const res = await api.compactConversation(activeConv.id);
+        if (res.compacted) {
+          setActiveConv(prev =>
+            prev ? { ...prev, summary: res.summary, summarized_until_rowid: res.summarized_until_rowid } : prev
+          );
+          showToast(`Compacted ${res.folded_count ?? 0} earlier messages`);
+        } else {
+          showToast(res.reason || 'Not enough messages to compact yet');
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Compaction failed');
+      }
+      return;
+    }
+
+    const pickedModel = detail.model?.key || selectedModel;
+    if (pickedModel && pickedModel !== selectedModel) setSelectedModel(pickedModel);
+    if (detail.effort && detail.effort !== effort) setEffort(detail.effort);
+    runStream({
+      rawText: text,
+      modelOverride: pickedModel,
+      effortOverride: detail.effort,
+    });
+  };
+
+  const handleRateMessage = async (msgId: string, rating: number) => {
+    if (msgId.startsWith('temp-')) return;
+    setActiveConv(prev =>
+      prev
+        ? { ...prev, messages: prev.messages.map(m => (m.id === msgId ? { ...m, rating } : m)) }
+        : prev
+    );
+    try {
+      await api.rateMessage(msgId, rating);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const handleExportMarkdown = () => {
+    if (!activeConv) return;
+    const lines: string[] = [
+      `# ${activeConv.title}`,
+      ``,
+      `- **Model:** \`${activeConv.model}\``,
+      `- **Exported:** ${new Date().toLocaleString()}`,
+      ``,
+      `---`,
+      ``,
+    ];
+    for (const m of activeConv.messages) {
+      lines.push(`### ${m.role === 'user' ? 'User' : 'FROM'}`);
+      if (m.thinking) {
+        lines.push(`<details><summary>Reasoning</summary>\n\n${m.thinking}\n\n</details>\n`);
+      }
+      lines.push(m.content || '_No content_');
+      lines.push('');
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeConv.title.replace(/[^a-z0-9-_]+/gi, '_').toLowerCase() || 'from-chat'}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Exported Markdown');
+  };
+
+  // Compute live SignalOrb phase
+  const lastMsg = activeConv?.messages[activeConv.messages.length - 1];
+  const orbState: 'idle' | 'listening' | 'thinking' | 'speaking' = isDictating
+    ? 'listening'
+    : busy
+      ? lastMsg?.content
+        ? 'speaking'
+        : 'thinking'
+      : 'idle';
+
+  // Compute live ContextMeter items & limit
+  const contextLimit = useMemo(() => {
+    const base = parseInt(settings.num_ctx, 10) || 32768;
+    if (effort === 'Max' || effort === 'Extra') return Math.max(base, 32768);
+    return base;
+  }, [settings.num_ctx, effort]);
+
+  const contextItems = useMemo<ContextItem[]>(() => {
+    const sysPrompt = activeConv?.system_prompt || presets[0]?.system_prompt || '';
+    const instructionsTokens = estimateTokens(sysPrompt);
+    const msgs = activeConv?.messages || [];
+    const summarizedUntil = activeConv?.summarized_until_rowid || 0;
+    const summaryTokens = estimateTokens(activeConv?.summary || '');
+
+    // Count only unsummarized messages (compacted turns live in summaryTokens instead!)
+    let convoTokens = 0;
+    for (const m of msgs) {
+      if (summarizedUntil > 0 && m.rowid != null && m.rowid <= summarizedUntil) continue;
+      convoTokens += estimateTokens(m.content);
+    }
+
+    // Approximate recalled memories budget (up to 8 active memories)
+    const memoryTokens =
+      settings.memory_enabled === 'false'
+        ? 0
+        : memories.slice(0, 8).reduce((sum, item) => sum + estimateTokens(item.content), 0);
+
+    // Approximate uploaded documents context budget (capped at 42% of num_ctx)
+    const rawDocTokens = (activeConv?.documents || []).reduce((sum, d) => sum + (d.total_tokens || 0), 0);
+    const docTokens = Math.min(rawDocTokens, Math.round(contextLimit * 0.42));
+
+    // Only include live reasoning tokens while the current turn is still generating
+    const latest = msgs[msgs.length - 1];
+    const activeReasoningTokens = latest?.streaming ? estimateTokens(latest.thinking) : 0;
+
+    const items: ContextItem[] = [
+      { label: 'Conversation', tokens: convoTokens, color: '#688dff' },
+    ];
+    if (docTokens > 0) {
+      items.push({ label: 'Files', tokens: docTokens, color: '#38bdf8' });
+    }
+    if (summaryTokens > 0) {
+      items.push({ label: 'Compacted summary', tokens: summaryTokens, color: '#3ec8ab' });
+    }
+    if (memoryTokens > 0) {
+      items.push({ label: 'Memory', tokens: memoryTokens, color: '#c68fff' });
+    }
+    if (activeReasoningTokens > 0) {
+      items.push({ label: 'Live thinking', tokens: activeReasoningTokens, color: '#f472b6' });
+    }
+    items.push({ label: 'Instructions', tokens: instructionsTokens, color: '#ffb254' });
+    return items;
+  }, [activeConv, presets, memories, settings.memory_enabled, contextLimit]);
+
+  const promptBarModels = useMemo<PromptBarModel[]>(() => {
+    const saved = parseSavedModels(settings.saved_models);
+    const liveSet = new Set(connected ? availableModels : []);
+    const byName = new Map<string, PromptBarModel>();
+
+    for (const m of saved) {
+      byName.set(m.name, {
+        key: m.name,
+        name: formatShortModelName(m.name),
+        tag: liveSet.has(m.name) ? 'Live' : m.tag || 'Saved',
+      });
+    }
+    for (const liveName of availableModels) {
+      if (!liveName) continue;
+      if (!byName.has(liveName)) {
+        byName.set(liveName, {
+          key: liveName,
+          name: formatShortModelName(liveName),
+          tag: connected ? 'Live' : 'Ollama',
+        });
+      }
+    }
+    if (selectedModel && !byName.has(selectedModel)) {
+      byName.set(selectedModel, {
+        key: selectedModel,
+        name: formatShortModelName(selectedModel),
+        tag: 'Active',
+      });
+    }
+    return Array.from(byName.values());
+  }, [availableModels, connected, selectedModel, settings.saved_models]);
+
+  const promptBarSources = useMemo<PromptBarSource[]>(
+    () => [
+      {
+        key: 'upload-files',
+        name: 'Upload files',
+        icon: Attachment01Icon,
+        attach: true,
+      },
+    ],
+    []
+  );
+
+  const filteredConversations = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return conversations;
+    return conversations.filter(c => c.title.toLowerCase().includes(q));
+  }, [conversations, searchQuery]);
+
+  const activePreset = presets.find(p => p.id === activeConv?.preset_id) || presets[0];
+
+  const hasMessages = Boolean(activeConv && activeConv.messages.length > 0);
+  const pendingDocs = useMemo(
+    () => (activeConv?.documents || []).filter(d => !d.message_id),
+    [activeConv?.documents]
+  );
+
+  return (
+    <div className="studio-shell">
+      <GargantuaBackground dimmed={hasMessages} sidebarOpen={sidebarOpen} />
+
+      {/* Universal file picker */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept={UNIVERSAL_ACCEPT}
+        style={{ display: 'none' }}
+        onChange={onFileInputChange}
+      />
+
+      {/* Left Sidebar */}
+      <aside className={`sidebar${sidebarOpen ? '' : ' sidebar--collapsed'}`}>
+        <div className="sidebar-top">
+          <div className="brand-row">
+            <div className="brand">
+              <div className="brand-text">
+                <strong>FROM</strong>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="icon-btn icon-btn--ghost"
+              onClick={() => setSidebarOpen(false)}
+              aria-label="Collapse sidebar"
+            >
+              <HugeiconsIcon icon={Menu01Icon} size={18} strokeWidth={2} />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className="new-chat-btn"
+            onClick={() => createNewChat(activePreset?.id || 'cybersec-coder')}
+          >
+            <HugeiconsIcon icon={PlusSignIcon} size={16} strokeWidth={2.2} />
+            <span>New Chat</span>
+          </button>
+
+          <div className="search-wrap">
+            <HugeiconsIcon icon={Search01Icon} size={15} strokeWidth={1.9} />
+            <input
+              type="text"
+              placeholder="Search chats…"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="conv-list">
+          {filteredConversations.length === 0 ? (
+            <div className="conv-empty">No conversations yet</div>
+          ) : (
+            filteredConversations.map(conv => {
+              const isSelected = activeConv?.id === conv.id;
+              const isEditing = editingTitleId === conv.id;
+              return (
+                <div
+                  key={conv.id}
+                  className={`conv-item${isSelected ? ' conv-item--active' : ''}`}
+                  onClick={() => !isEditing && selectConversation(conv.id)}
+                >
+                  {isEditing ? (
+                    <input
+                      autoFocus
+                      className="conv-rename-input"
+                      value={editingTitleValue}
+                      onChange={e => setEditingTitleValue(e.target.value)}
+                      onBlur={() => handleRenameSubmit(conv.id)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') handleRenameSubmit(conv.id);
+                        if (e.key === 'Escape') setEditingTitleId(null);
+                      }}
+                      onClick={e => e.stopPropagation()}
+                    />
+                  ) : (
+                    <>
+                      <span className="conv-title" title={conv.title}>
+                        {conv.title}
+                      </span>
+                      <button
+                        type="button"
+                        className="conv-edit-btn"
+                        aria-label="Rename conversation"
+                        onClick={e => {
+                          e.stopPropagation();
+                          setEditingTitleId(conv.id);
+                          setEditingTitleValue(conv.title);
+                        }}
+                      >
+                        <HugeiconsIcon icon={Edit02Icon} size={13} strokeWidth={2} />
+                      </button>
+                    </>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="sidebar-footer">
+          {activeConv ? (
+            <div className="sidebar-delete-wrap">
+              <HoldButton
+                size="sm"
+                holdTime={1200}
+                doneLabel="Deleted"
+                backgroundColor="#1c1c21"
+                fillColor="#dc3745"
+                textColor="#d4d4d8"
+                radius={11}
+                disabled={busy}
+                className="sidebar-hold-delete"
+                icon={<HugeiconsIcon icon={Delete02Icon} size={14} strokeWidth={2} />}
+                onHold={handleDeleteActive}
+              >
+                Hold to delete chat
+              </HoldButton>
+            </div>
+          ) : null}
+
+          <div className="colab-status-stack">
+            <button
+              type="button"
+              className="colab-status-card"
+              onClick={() => setSettingsOpen(true)}
+              title={connectionError || settings.ollama_url}
+            >
+              <span
+                className={`status-dot${
+                  recoveryPhase === 'connected'
+                    ? ' status-dot--ok'
+                    : recoveryPhase === 'reconnecting' || recoveryPhase === 'checking' || recoveryPhase === 'verifying_model'
+                      ? ' status-dot--pulse'
+                      : ' status-dot--off'
+                }`}
+              />
+              <div className="status-meta">
+                <strong>
+                  {recoveryPhase === 'connected'
+                    ? 'Colab Connected'
+                    : recoveryPhase === 'verifying_model'
+                      ? 'Loading Model…'
+                      : recoveryPhase === 'reconnecting' || recoveryPhase === 'checking'
+                        ? 'Syncing Colab…'
+                        : 'Colab Offline'}
+                </strong>
+                <span>
+                  {recoveryPhase === 'connected'
+                    ? `${formatShortModelName(selectedModel)}${latencyMs != null ? ` · ${latencyMs}ms` : ''}`
+                    : recoveryNote}
+                </span>
+              </div>
+              <HugeiconsIcon icon={Settings02Icon} size={16} strokeWidth={1.9} />
+            </button>
+            {recoveryPhase === 'offline' && cloudConfig.colabNotebookUrl ? (
+              <a
+                href={cloudConfig.colabNotebookUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="open-colab-btn"
+              >
+                Open Colab Notebook to Restart
+              </a>
+            ) : null}
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Workspace with Drag-and-Drop Universal File Upload */}
+      <main
+        className="workspace"
+        onDragEnter={e => {
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            dragDepthRef.current += 1;
+            setDraggingFiles(true);
+          }
+        }}
+        onDragOver={e => {
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+          }
+        }}
+        onDragLeave={e => {
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setDraggingFiles(false);
+          }
+        }}
+        onDrop={async e => {
+          e.preventDefault();
+          dragDepthRef.current = 0;
+          setDraggingFiles(false);
+          const dropped = Array.from(e.dataTransfer?.files || []);
+          if (dropped.length) await uploadFilesToConversation(dropped);
+        }}
+      >
+        {draggingFiles ? (
+          <div className="drop-overlay">
+            <div className="drop-overlay-card">
+              <HugeiconsIcon icon={Attachment01Icon} size={30} strokeWidth={1.8} />
+              <strong>Drop files to upload</strong>
+              <span>PDF, Word, PowerPoint, Excel, CSV, JSON, Code, Text &amp; Images</span>
+            </div>
+          </div>
+        ) : null}
+        {/* Top Bar */}
+        <header className="topbar">
+          <div className="topbar-left">
+            {!sidebarOpen ? (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setSidebarOpen(true)}
+                aria-label="Open sidebar"
+              >
+                <HugeiconsIcon icon={Menu01Icon} size={18} strokeWidth={2} />
+              </button>
+            ) : null}
+          </div>
+
+          <div className="topbar-right">
+            {activeConv && activeConv.messages.length > 0 ? (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={handleExportMarkdown}
+                title="Export chat as Markdown"
+                aria-label="Export Markdown"
+              >
+                <HugeiconsIcon icon={Download01Icon} size={17} strokeWidth={1.9} />
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setSettingsOpen(true)}
+              title="Settings, Models & Colab Setup"
+              aria-label="Settings"
+            >
+              <HugeiconsIcon icon={Settings02Icon} size={17} strokeWidth={1.9} />
+            </button>
+
+            {/* Floating ContextMeter in top-right */}
+            <div className="context-meter-anchor">
+              <div className="context-meter-float">
+                <ContextMeter
+                  title="T4 Context Window"
+                  limit={contextLimit}
+                  segments={48}
+                  defaultOpen={false}
+                  showRemaining
+                  surfaceColor="#111114"
+                  color="#f4f4f5"
+                  width={280}
+                  radius={12}
+                  items={contextItems}
+                />
+              </div>
+            </div>
+          </div>
+        </header>
+
+        {/* Scrollable Chat Thread */}
+        <section className="chat-scroll" ref={scrollAreaRef} onScroll={handleScroll}>
+          {!activeConv || activeConv.messages.length === 0 ? null : (
+            <div className="message-stream">
+              {activeConv.messages.map((msg, idx) => {
+                const isLast = idx === activeConv.messages.length - 1;
+                const isUser = msg.role === 'user';
+                const thinkingSteps = splitThinkingSteps(msg.thinking);
+                const isThinkingNow = Boolean(msg.streaming && !msg.thinkingDone && msg.thinking.length > 0);
+                const isWaitingFirstToken = Boolean(msg.streaming && !msg.content && !msg.thinking);
+
+                return (
+                  <article key={msg.id} className={`msg-row msg-row--${msg.role}`}>
+                    {isUser ? (
+                      <div className="user-turn-stack">
+                        {msg.documents && msg.documents.length > 0 ? (
+                          <div className="user-msg-files">
+                            {msg.documents.map(doc => (
+                              <button
+                                key={doc.id}
+                                type="button"
+                                className="user-msg-file-card"
+                                title="Click to preview extracted content"
+                                onClick={() => handleOpenPreview(doc)}
+                              >
+                                <span className="file-ext-badge">
+                                  {doc.extension.replace(/^\./, '').toUpperCase() || 'FILE'}
+                                </span>
+                                <div className="user-msg-file-meta">
+                                  <strong>{doc.filename}</strong>
+                                  <span>
+                                    {doc.summary_label} · {formatBytes(doc.size_bytes)}
+                                  </span>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+                        {msg.content ? (
+                          <div className="user-bubble">
+                            <MarkdownView content={msg.content} />
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div className="assistant-turn">
+                        <div className="assistant-avatar">
+                          <SignalOrb
+                            state={msg.streaming ? (msg.content ? 'speaking' : 'thinking') : 'idle'}
+                            size={28}
+                            color="#2852f5"
+                            highlight="#7ec9ff"
+                            paused={!msg.streaming}
+                            followPointer={false}
+                          />
+                        </div>
+
+                        <div className="assistant-body">
+                          {/* Compact transparent Claude-style Thinking loader */}
+                          {isWaitingFirstToken ? (
+                            <div className="loader-slot">
+                              <LatticeLoader
+                                status="working"
+                                label="Thinking"
+                                doneLabel="Thought for"
+                                errorLabel="Failed after"
+                                pattern="orbit"
+                                grid={3}
+                                shape="round"
+                                color="#a1a1aa"
+                                glow={false}
+                                cellSize={4}
+                                gap={1.5}
+                                fontSize={13}
+                                showTimer
+                              />
+                            </div>
+                          ) : null}
+
+                          {/* Transparent Claude-style ThoughtLine for reasoning trace */}
+                          {msg.thinking ? (
+                            <div className="thought-slot">
+                              <ThoughtLine
+                                label="Thinking…"
+                                doneLabel="Thought for"
+                                glyph="sparkle"
+                                color="#a1a1aa"
+                                glyphColor="#a1a1aa"
+                                fontSize={13}
+                                working={isThinkingNow}
+                                steps={thinkingSteps}
+                                collapsible
+                                collapseOnSettle
+                                showTimer
+                              />
+                            </div>
+                          ) : null}
+
+                          {/* Subtle Tool Execution Badges (Web Search, CVE, IP, Calc) */}
+                          {msg.tools_used && msg.tools_used.length > 0 ? (
+                            <div className="tool-trace-row">
+                              {msg.tools_used.map((t, i) => (
+                                <span key={`${t.tool}-${i}`} className="tool-trace-pill">
+                                  {t.tool.replace('_', ' ')}
+                                  {t.count != null ? ` (${t.count})` : ''}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          {/* Streamed Markdown Response */}
+                          {msg.content ? <MarkdownView content={msg.content} /> : null}
+
+                          {/* Generated Downloadable Document Cards */}
+                          {msg.generated_files && msg.generated_files.length > 0 ? (
+                            <div className="generated-files-list">
+                              {msg.generated_files.map(gf => (
+                                <a
+                                  key={gf.id}
+                                  href={resolveApiUrl(gf.download_url)}
+                                  download={gf.filename}
+                                  className="generated-file-card"
+                                >
+                                  <span className="file-ext-badge">{gf.format.toUpperCase()}</span>
+                                  <div className="generated-file-info">
+                                    <strong>{gf.filename}</strong>
+                                    <span>{formatBytes(gf.size_bytes)} · Ready to download</span>
+                                  </div>
+                                  <span className="generated-file-dl">
+                                    <HugeiconsIcon icon={Download01Icon} size={15} strokeWidth={2} />
+                                    <span>Download</span>
+                                  </span>
+                                </a>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          {/* Error Banner */}
+                          {msg.error ? (
+                            <div className="error-card">
+                              <LatticeLoader
+                                status="error"
+                                errorLabel="Request failed"
+                                pattern="orbit"
+                                grid={3}
+                                fontSize={13}
+                                cellSize={5}
+                                showTimer={false}
+                              />
+                              <p>{msg.error}</p>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={() => setSettingsOpen(true)}
+                              >
+                                Check Colab Settings
+                              </button>
+                            </div>
+                          ) : null}
+
+                          {/* Action Bar + Metrics + React Bits PeekRating */}
+                          {!msg.streaming && (msg.content || msg.error) ? (
+                            <div className="assistant-footer">
+                              <div className="assistant-actions">
+                                {msg.content ? (
+                                  <button
+                                    type="button"
+                                    className="msg-action-btn"
+                                    onClick={async () => {
+                                      await navigator.clipboard.writeText(msg.content);
+                                      setCopiedMsgId(msg.id);
+                                      setTimeout(() => setCopiedMsgId(null), 1500);
+                                    }}
+                                  >
+                                    <HugeiconsIcon
+                                      icon={copiedMsgId === msg.id ? Tick02Icon : Copy01Icon}
+                                      size={14}
+                                      strokeWidth={2}
+                                    />
+                                    <span>{copiedMsgId === msg.id ? 'Copied' : 'Copy'}</span>
+                                  </button>
+                                ) : null}
+
+                                {isLast ? (
+                                  <button
+                                    type="button"
+                                    className="msg-action-btn"
+                                    disabled={busy}
+                                    onClick={() => runStream({ rawText: '', regenerate: true })}
+                                  >
+                                    <HugeiconsIcon icon={RefreshIcon} size={14} strokeWidth={2} />
+                                    <span>Regenerate</span>
+                                  </button>
+                                ) : null}
+
+                                {msg.content ? (
+                                  <div className="export-dropdown-wrap">
+                                    <button
+                                      type="button"
+                                      className="msg-action-btn msg-action-btn--download"
+                                      disabled={exportingMsgId === msg.id}
+                                      onClick={() =>
+                                        setExportMenuMsgId(curr => (curr === msg.id ? null : msg.id))
+                                      }
+                                    >
+                                      <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={2} />
+                                      <span>{exportingMsgId === msg.id ? 'Creating…' : 'Download ▾'}</span>
+                                    </button>
+                                    {exportMenuMsgId === msg.id ? (
+                                      <div className="export-dropdown-menu">
+                                        {EXPORT_FORMATS.map(f => (
+                                          <button
+                                            key={f.key}
+                                            type="button"
+                                            className="export-dropdown-item"
+                                            onClick={() => handleExportMessageAsDoc(msg, f.key)}
+                                          >
+                                            {f.label}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                ) : null}
+
+                                {msg.metrics?.elapsed_sec ? (
+                                  <span className="metrics-pill">
+                                    {msg.metrics.tokens_per_sec ? `${msg.metrics.tokens_per_sec} tok/s · ` : ''}
+                                    {msg.metrics.eval_count ? `${msg.metrics.eval_count} tok · ` : ''}
+                                    {msg.metrics.elapsed_sec}s
+                                  </span>
+                                ) : null}
+                              </div>
+
+                              {msg.content && !msg.error ? (
+                                <div className="rating-slot" title="Rate this FROM response">
+                                  <PeekRating
+                                    value={msg.rating || 0}
+                                    count={5}
+                                    shape="star"
+                                    labels={['Buggy', 'Needs fix', 'Good', 'Solid', 'Ship it']}
+                                    activeColor="#ffb627"
+                                    idleColor="#3f3f46"
+                                    tipColor="#1d1e24"
+                                    tipTextColor="#f4f4f5"
+                                    size={17}
+                                    lift={5}
+                                    magnify={1.18}
+                                    showTip
+                                    allowClear
+                                    onChange={val => handleRateMessage(msg.id, val)}
+                                  />
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+              <div ref={messagesEndRef} />
+            </div>
+          )}
+        </section>
+
+        {/* Bottom Composer Dock: Staged Pending Files + PromptBar */}
+        <footer className="composer-dock">
+          <div className="composer-inner">
+            {uploadingState || pendingDocs.length > 0 ? (
+              <div className="uploaded-tray">
+                {uploadingState ? (
+                  <div className="upload-progress-bar">
+                    <div className="upload-progress-meta">
+                      <span>
+                        {uploadingState.progress < 95
+                          ? `Uploading ${uploadingState.count} file${uploadingState.count === 1 ? '' : 's'}…`
+                          : 'Extracting document content…'}
+                      </span>
+                      <span>{uploadingState.progress}%</span>
+                    </div>
+                    <div className="upload-progress-track">
+                      <div
+                        className="upload-progress-fill"
+                        style={{ width: `${uploadingState.progress}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : null}
+
+                {pendingDocs.length > 0 ? (
+                  <div className="uploaded-chips">
+                    {pendingDocs.map(doc => (
+                      <div key={doc.id} className="uploaded-chip">
+                        <button
+                          type="button"
+                          className="uploaded-chip-main"
+                          title="Preview extracted content"
+                          onClick={() => handleOpenPreview(doc)}
+                        >
+                          <span className="file-ext-badge">
+                            {doc.extension.replace(/^\./, '').toUpperCase() || 'FILE'}
+                          </span>
+                          <span className="uploaded-chip-name">{doc.filename}</span>
+                          <span className="uploaded-chip-meta">
+                            {doc.summary_label} · {formatBytes(doc.size_bytes)}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="uploaded-chip-remove"
+                          aria-label={`Remove ${doc.filename}`}
+                          onClick={() => handleRemoveDocument(doc.id)}
+                        >
+                          <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={2.2} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            <PromptBar
+              placeholder="Ask FROM — type / for security commands or @ for sources…"
+              sources={promptBarSources}
+              commands={PROMPT_COMMANDS}
+              models={promptBarModels}
+              defaultModel={selectedModel}
+              efforts={EFFORT_LEVELS}
+              defaultEffort={effort}
+              onEffortChange={next => setEffort(next)}
+              busy={busy}
+              hasExternalAttachments={pendingDocs.length > 0}
+              onSend={handlePromptSend}
+              onStop={() => abortRef.current?.abort()}
+              onAttach={handleAttachFiles}
+              onDictate={handleDictate}
+              background="#111114"
+              color="#fafafa"
+              menuBackground="#141418"
+              sparkColor="#8b5cf6"
+              sparkBoost={1}
+              width={760}
+              radius={22}
+              maxRows={6}
+            />
+          </div>
+        </footer>
+      </main>
+
+      {/* Settings Modal (Connection, Memory, Models Library, Colab Setup & Checklist) */}
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        settings={settings}
+        liveModels={availableModels}
+        connected={connected}
+        activeConversationId={activeConv?.id ?? null}
+        activeSummary={activeConv?.summary || ''}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsTab('connection');
+        }}
+        onSaved={(next, models) => {
+          setSettings(next);
+          setSelectedModel(next.default_model);
+          if (models && models.length) setAvailableModels(models);
+          refreshModels();
+          showToast('Settings saved');
+        }}
+        onClearedAll={() => {
+          setConversations([]);
+          setActiveConv(null);
+          showToast('All chat history cleared');
+        }}
+        onMemoriesChanged={items => setMemories(items)}
+        onConversationCompacted={(summary, untilRowid) => {
+          setActiveConv(prev =>
+            prev ? { ...prev, summary, summarized_until_rowid: untilRowid } : prev
+          );
+        }}
+        onCloudConfigSaved={nextCloud => {
+          retryAttemptsRef.current = 0;
+          openedColabForOutageRef.current = false;
+          setCloudConfig(nextCloud);
+        }}
+      />
+
+      {/* Document Preview Modal */}
+      {previewDoc ? (
+        <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && setPreviewDoc(null)}>
+          <div className="modal-card modal-card--wide" role="dialog" aria-modal="true" aria-label="File Preview">
+            <div className="modal-header">
+              <div>
+                <h2>{previewDoc.filename}</h2>
+                <p>
+                  {previewDoc.summary_label} · {formatBytes(previewDoc.size_bytes)} · ~
+                  {previewDoc.total_tokens.toLocaleString()} tokens
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setPreviewDoc(null)}
+                aria-label="Close preview"
+              >
+                <HugeiconsIcon icon={Cancel01Icon} size={18} strokeWidth={2} />
+              </button>
+            </div>
+            <div className="modal-body">
+              {previewDoc.warnings?.length ? (
+                <div className="guide-note">{previewDoc.warnings.join(' ')}</div>
+              ) : null}
+              {previewDoc.chunks && previewDoc.chunks.length > 0 ? (
+                <div className="preview-chunks">
+                  {previewDoc.chunks.slice(0, 20).map(ch => (
+                    <div key={ch.chunk_index} className="preview-chunk">
+                      <div className="preview-chunk-loc">{ch.location}</div>
+                      <pre className="preview-chunk-body">{ch.content}</pre>
+                    </div>
+                  ))}
+                  {previewDoc.chunks.length > 20 ? (
+                    <div className="conv-empty">
+                      Showing first 20 of {previewDoc.chunks.length} extracted sections (all searchable by FROM).
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <pre className="preview-chunk-body">{previewDoc.preview_text || 'No text preview available.'}</pre>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {toast ? <div className="toast">{toast}</div> : null}
+    </div>
+  );
+}

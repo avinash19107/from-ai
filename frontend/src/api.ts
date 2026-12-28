@@ -1,0 +1,323 @@
+import { resolveApiUrl } from './colabMonitor';
+import type {
+  AppSettings,
+  ConnectionTestResult,
+  ConversationDetail,
+  ConversationSummary,
+  EvalRunRecord,
+  GeneratedFileItem,
+  MemoryItem,
+  MessageMetrics,
+  Preset,
+  SandboxResult,
+  SavedModel,
+  UploadedDocument,
+  UploadedFile,
+} from './types';
+
+async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(resolveApiUrl(url), {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Request failed (${res.status})`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getPresets: () => jsonFetch<{ presets: Preset[] }>('/api/presets'),
+  getSettings: () => jsonFetch<{ settings: AppSettings }>('/api/settings'),
+  updateSettings: (updates: Partial<{
+    ollama_url: string;
+    default_model: string;
+    saved_models: SavedModel[];
+    temperature: number;
+    top_p: number;
+    num_ctx: number;
+    think_mode: string;
+    memory_enabled: boolean;
+    auto_compact_enabled: boolean;
+    compact_threshold: number;
+    web_search_enabled: boolean;
+    self_critique_enabled: boolean;
+    smart_routing_enabled: boolean;
+    fast_model: string;
+    embed_model: string;
+  }>) =>
+    jsonFetch<{ settings: AppSettings }>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    }),
+  testConnection: (ollamaUrl?: string) =>
+    jsonFetch<ConnectionTestResult>('/api/connection/test', {
+      method: 'POST',
+      body: JSON.stringify({ ollama_url: ollamaUrl || null }),
+    }),
+  listModels: () =>
+    jsonFetch<{ connected: boolean; latency_ms?: number; error?: string; models: string[] }>(
+      '/api/models'
+    ),
+  listConversations: () => jsonFetch<{ conversations: ConversationSummary[] }>('/api/conversations'),
+  createConversation: (payload: {
+    title?: string;
+    model?: string;
+    preset_id?: string;
+    system_prompt?: string;
+  }) =>
+    jsonFetch<{ conversation: ConversationDetail }>('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getConversation: (id: string) =>
+    jsonFetch<{ conversation: ConversationDetail }>(`/api/conversations/${id}`),
+  updateConversation: (
+    id: string,
+    payload: { title?: string; model?: string; preset_id?: string; system_prompt?: string }
+  ) =>
+    jsonFetch<{ conversation: ConversationSummary }>(`/api/conversations/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteConversation: (id: string) =>
+    jsonFetch<{ deleted: boolean; id: string }>(`/api/conversations/${id}`, {
+      method: 'DELETE',
+    }),
+  clearAllConversations: () =>
+    jsonFetch<{ cleared: boolean }>('/api/conversations', { method: 'DELETE' }),
+  rateMessage: (messageId: string, rating: number) =>
+    jsonFetch<{ id: string; rating: number }>(`/api/messages/${messageId}/rating`, {
+      method: 'PATCH',
+      body: JSON.stringify({ rating }),
+    }),
+  listMemories: () => jsonFetch<{ memories: MemoryItem[] }>('/api/memories'),
+  createMemory: (payload: { content: string; category?: string; pinned?: boolean }) =>
+    jsonFetch<{ memory: MemoryItem }>('/api/memories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateMemory: (id: string, payload: { content?: string; category?: string; pinned?: boolean }) =>
+    jsonFetch<{ memory: MemoryItem }>(`/api/memories/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteMemory: (id: string) =>
+    jsonFetch<{ deleted: boolean; id: string }>(`/api/memories/${id}`, { method: 'DELETE' }),
+  clearAllMemories: () => jsonFetch<{ cleared: boolean }>('/api/memories', { method: 'DELETE' }),
+  compactConversation: (convId: string) =>
+    jsonFetch<{
+      compacted: boolean;
+      folded_count?: number;
+      reason?: string;
+      summary: string;
+      summarized_until_rowid: number;
+    }>(`/api/conversations/${convId}/compact`, { method: 'POST' }),
+  uploadFiles: (
+    convId: string,
+    files: File[],
+    onProgress?: (pct: number) => void
+  ): Promise<{ documents: UploadedDocument[]; errors: Array<{ filename: string; error: string }> }> =>
+    new Promise((resolve, reject) => {
+      const form = new FormData();
+      for (const f of files) form.append('files', f);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', resolveApiUrl(`/api/conversations/${convId}/files`));
+      xhr.upload.onprogress = ev => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(Math.min(95, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress?.(100);
+          try {
+            resolve(JSON.parse(xhr.responseText));
+          } catch {
+            reject(new Error('Invalid upload response'));
+          }
+        } else {
+          try {
+            const err = JSON.parse(xhr.responseText);
+            reject(new Error(err.detail || `Upload failed (${xhr.status})`));
+          } catch {
+            reject(new Error(xhr.responseText || `Upload failed (${xhr.status})`));
+          }
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error while uploading files'));
+      xhr.send(form);
+    }),
+  getFilePreview: (docId: string) =>
+    jsonFetch<{ document: UploadedDocument }>(`/api/files/${docId}`),
+  deleteFile: (docId: string) =>
+    jsonFetch<{ deleted: boolean; id: string }>(`/api/files/${docId}`, { method: 'DELETE' }),
+  generateDocument: (payload: {
+    conversation_id?: string;
+    message_id?: string;
+    format: string;
+    filename?: string;
+    title?: string;
+    markdown?: string;
+  }) =>
+    jsonFetch<{ file: GeneratedFileItem }>('/api/documents/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  runSandbox: (code: string) =>
+    jsonFetch<SandboxResult>('/api/sandbox/run', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  listEvals: () => jsonFetch<{ runs: EvalRunRecord[] }>('/api/evals'),
+  runEvals: (model?: string) =>
+    jsonFetch<{ run: EvalRunRecord }>('/api/evals/run', {
+      method: 'POST',
+      body: JSON.stringify({ model: model || null }),
+    }),
+  pullModel: async (
+    name: string,
+    onProgress: (info: { status: string; completed: number; total: number }) => void
+  ): Promise<void> => {
+    const res = await fetch(resolveApiUrl('/api/models/pull'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+    if (!res.ok || !res.body) {
+      throw new Error((await res.text()) || `HTTP ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buffer.indexOf('\n\n')) !== -1) {
+        const chunk = buffer.slice(0, idx).replace(/\r/g, '');
+        buffer = buffer.slice(idx + 2);
+        let eventName = '';
+        const dataLines: string[] = [];
+        for (const line of chunk.split('\n')) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (!dataLines.length) continue;
+        const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+        if (eventName === 'error') throw new Error(String(payload.error || 'Pull failed'));
+        if (eventName === 'progress') {
+          onProgress({
+            status: String(payload.status || ''),
+            completed: Number(payload.completed || 0),
+            total: Number(payload.total || 0),
+          });
+        }
+      }
+    }
+  },
+};
+
+export interface StreamHandlers {
+  onMeta?: (data: {
+    conversation_id: string;
+    user_message_id: string | null;
+    assistant_message_id: string;
+    title: string | null;
+    model: string;
+    effort: string;
+    route?: string;
+    recalled_memories?: number;
+    tools?: Array<{ tool: string; query: string; ok: boolean; count?: number }>;
+  }) => void;
+  onRefined?: (data: { assistant_message_id: string; content: string }) => void;
+  onCompacted?: (data: {
+    summary: string;
+    summarized_until_rowid: number;
+    folded_count: number;
+  }) => void;
+  onThinking?: (delta: string) => void;
+  onToken?: (delta: string) => void;
+  onFilesGenerated?: (data: {
+    assistant_message_id: string;
+    files: GeneratedFileItem[];
+    clean_content: string;
+  }) => void;
+  onDone?: (data: { assistant_message_id: string; metrics: MessageMetrics }) => void;
+  onError?: (error: string) => void;
+}
+
+export async function streamChat(
+  body: {
+    conversation_id: string;
+    message: string;
+    model?: string;
+    think_mode?: string;
+    effort?: string;
+    context_ids?: string[];
+    document_ids?: string[];
+    attachments?: Array<Pick<UploadedFile, 'name' | 'content'>>;
+    regenerate?: boolean;
+  },
+  handlers: StreamHandlers,
+  signal: AbortSignal
+): Promise<void> {
+  const response = await fetch(resolveApiUrl('/api/chat/stream'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!response.ok || !response.body) {
+    const errText = await response.text().catch(() => `HTTP ${response.status}`);
+    handlers.onError?.(errText || `HTTP ${response.status}`);
+    return;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const dispatch = (rawEvent: string) => {
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of rawEvent.split('\n')) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (!dataLines.length) return;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (eventName === 'meta') handlers.onMeta?.(payload as never);
+    else if (eventName === 'compacted') handlers.onCompacted?.(payload as never);
+    else if (eventName === 'thinking') handlers.onThinking?.(String(payload.delta || ''));
+    else if (eventName === 'token') handlers.onToken?.(String(payload.delta || ''));
+    else if (eventName === 'files_generated') handlers.onFilesGenerated?.(payload as never);
+    else if (eventName === 'refined') handlers.onRefined?.(payload as never);
+    else if (eventName === 'done') handlers.onDone?.(payload as never);
+    else if (eventName === 'error') handlers.onError?.(String(payload.error || 'Unknown stream error'));
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx: number;
+    while ((idx = buffer.indexOf('\n\n')) !== -1) {
+      const chunk = buffer.slice(0, idx).replace(/\r/g, '');
+      buffer = buffer.slice(idx + 2);
+      if (chunk.trim()) dispatch(chunk);
+    }
+  }
+  if (buffer.trim()) dispatch(buffer.replace(/\r/g, ''));
+}

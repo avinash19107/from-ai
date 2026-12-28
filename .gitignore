@@ -1,0 +1,22 @@
+# Python & virtual environment
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Local runtime data & generated files (never commit private chats or DB!)
+data/
+.env
+.env.local
+
+# Frontend dependencies & build outputs
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+static/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
