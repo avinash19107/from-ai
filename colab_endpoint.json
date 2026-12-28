@@ -1,6 +1,6 @@
 {
-  "backend_url": "",
+  "backend_url": "https://33a1a0079f7025.app.lhr.life",
   "model": "qwen3.5:9b-q4_K_M",
-  "status": "offline",
-  "updated_at": ""
+  "status": "ready",
+  "updated_at": "2026-12-28T14:42:25.566953+00:00"
 }
