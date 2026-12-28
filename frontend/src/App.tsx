@@ -129,12 +129,29 @@ function estimateTokens(text: string): number {
 function splitThinkingSteps(raw: string): string[] {
   const cleaned = raw.trim();
   if (!cleaned) return [];
-  const paragraphs = cleaned
-    .split(/\n{2,}|\n(?=[-*•\d]+[\.)]\s)/)
-    .map(p => p.trim().replace(/\s+/g, ' '))
-    .filter(Boolean);
-  if (paragraphs.length > 0) return paragraphs.slice(-14);
-  return [cleaned];
+  // Filter out internal prompt/meta chatter and condense into concise 1-line Claude-style steps
+  const sentences = cleaned
+    .replace(/\r/g, '')
+    .split(/\n+|(?<=[.!?])\s+/)
+    .map(s => s.replace(/^[-*•\d.)]+\s*/, '').replace(/\s+/g, ' ').trim())
+    .filter(s => s.length >= 12)
+    .filter(
+      s =>
+        !/\b(system prompt|initial instructions|from-doc|formatting rules|markdown|keep it concise|add an emoji)\b/i.test(
+          s
+        )
+    );
+
+  const source = sentences.length > 0 ? sentences : [cleaned.replace(/\s+/g, ' ')];
+  const compact: string[] = [];
+  for (const s of source) {
+    const trimmed = s.length > 88 ? `${s.slice(0, 85).replace(/[,;:\s]+$/, '')}…` : s;
+    if (compact[compact.length - 1] !== trimmed) {
+      compact.push(trimmed);
+    }
+    if (compact.length >= 4) break;
+  }
+  return compact;
 }
 
 function expandSlashCommand(text: string): string {
@@ -1495,6 +1512,7 @@ export default function App() {
                                 glyphColor="#a1a1aa"
                                 fontSize={13}
                                 working={isThinkingNow}
+                                elapsed={!msg.streaming ? msg.metrics?.elapsed_sec : undefined}
                                 steps={thinkingSteps}
                                 collapsible
                                 collapseOnSettle
