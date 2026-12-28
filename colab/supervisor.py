@@ -87,7 +87,11 @@ def ensure_models() -> None:
             log(f"Model already present (skipping download): {model}")
 
 
-def ensure_backend() -> None:
+def ensure_backend(force_restart: bool = False) -> None:
+    if force_restart:
+        subprocess.run(["pkill", "-f", "uvicorn app:app"], stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+
     if not is_http_ok("http://127.0.0.1:8000/api/health", timeout=4):
         env = os.environ.copy()
         env["FROM_DATA_DIR"] = DATA_DIR
@@ -107,22 +111,46 @@ def ensure_backend() -> None:
         else:
             raise RuntimeError("FROM FastAPI backend failed to start — check /tmp/from_backend.log")
 
-    # Make sure DB settings point to local Colab Ollama (in case a stale tunnel URL was stored in Drive DB)
-    health = get_local_health()
-    if health and not health.get("ollama_connected"):
-        log("Local backend could not reach configured Ollama URL — resetting ollama_url to http://127.0.0.1:11434...")
-        try:
-            requests.post(
-                "http://127.0.0.1:8000/api/settings",
-                json={"ollama_url": "http://127.0.0.1:11434", "default_model": REQUIRED_MODELS[0]},
-                timeout=8,
-            )
-            health = get_local_health()
-        except Exception as exc:
-            log(f"Failed to update ollama_url setting: {exc}")
+    # Make sure DB settings point to local Colab Ollama & T4-safe num_ctx (16384 fits 100% in 16GB VRAM)
+    try:
+        cur_s = requests.get("http://127.0.0.1:8000/api/settings", timeout=6).json().get("settings", {})
+        patch: dict = {}
+        if cur_s.get("ollama_url") != "http://127.0.0.1:11434":
+            patch["ollama_url"] = "http://127.0.0.1:11434"
+        if str(cur_s.get("num_ctx", "")) == "32768":
+            patch["num_ctx"] = "16384"
+        if patch:
+            log(f"Applying Colab T4 optimal settings: {patch}")
+            requests.post("http://127.0.0.1:8000/api/settings", json=patch, timeout=8)
+    except Exception as exc:
+        log(f"Settings sync check skipped: {exc}")
 
+    health = get_local_health()
     if not health or not (health.get("ok") and health.get("model_ready")):
         log(f"Local /api/health not ready yet: {health}")
+
+
+def prewarm_model() -> None:
+    """Preloads Qwen 3.5 into Tesla T4 VRAM so the very first user chat replies in ~1-2s."""
+    model = REQUIRED_MODELS[0]
+    log(f"Pre-warming {model} into Tesla T4 GPU VRAM (keep_alive=30m)...")
+    try:
+        r = requests.post(
+            "http://127.0.0.1:11434/api/chat",
+            json={
+                "model": model,
+                "messages": [],
+                "keep_alive": "30m",
+                "options": {"num_ctx": 16384},
+            },
+            timeout=120,
+        )
+        if r.status_code == 200:
+            log(f"{model} is hot in GPU VRAM!")
+        else:
+            log(f"Model pre-warm returned HTTP {r.status_code}: {r.text[:160]}")
+    except Exception as exc:
+        log(f"Model pre-warm warning (non-fatal): {exc}")
 
 
 def publish_endpoint_to_github(public_url: str) -> bool:
@@ -321,7 +349,8 @@ def main() -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
     ensure_ollama()
     ensure_models()
-    ensure_backend()
+    prewarm_model()
+    ensure_backend(force_restart=True)
 
     local_h = get_local_health()
     log(f"Verified local /api/health: {local_h}")

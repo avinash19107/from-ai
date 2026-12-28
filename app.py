@@ -86,7 +86,7 @@ DEFAULT_SETTINGS: Dict[str, str] = {
     "saved_models": json.dumps(DEFAULT_SAVED_MODELS),
     "temperature": "0.6",
     "top_p": "0.9",
-    "num_ctx": "32768",
+    "num_ctx": "16384",
     "think_mode": "auto",  # auto | on | off
     "memory_enabled": "true",
     "auto_compact_enabled": "true",
@@ -1128,7 +1128,7 @@ async def pull_model(payload: PullModelRequest, request: Request) -> StreamingRe
     return StreamingResponse(
         gen(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
@@ -1887,6 +1887,7 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
             "model": active_model,
             "messages": ollama_messages,
             "stream": True,
+            "keep_alive": "30m",
             "options": {
                 "temperature": base_temp,
                 "top_p": float(settings.get("top_p", "0.9")),
@@ -1899,100 +1900,117 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
             ollama_body["format"] = "json"
 
         timeout = httpx.Timeout(connect=20.0, read=None, write=30.0, pool=20.0)
-        try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-                async with client.stream(
-                    "POST", f"{ollama_url}/api/chat", json=ollama_body
-                ) as resp:
-                    if resp.status_code != 200:
-                        raw_err = (await resp.aread()).decode("utf-8", errors="replace")
-                        if resp.status_code == 403:
-                            err_msg = (
-                                "Ollama returned 403 Forbidden. Restart your Colab tunnel with "
-                                '--http-host-header="localhost:11434".'
-                            )
-                        else:
-                            err_msg = f"Ollama HTTP {resp.status_code}: {raw_err[:300]}"
-                        yield sse_event("error", {"error": err_msg})
-                        return
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
-                    async for line in resp.aiter_lines():
-                        if await request.is_disconnected():
-                            break
-                        if not line.strip():
-                            continue
-                        try:
-                            chunk = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-
-                        if chunk.get("error"):
-                            yield sse_event("error", {"error": str(chunk["error"])})
+        async def pump_ollama() -> None:
+            try:
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                    async with client.stream(
+                        "POST", f"{ollama_url}/api/chat", json=ollama_body
+                    ) as resp:
+                        if resp.status_code != 200:
+                            raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                            if resp.status_code == 403:
+                                err_msg = (
+                                    "Ollama returned 403 Forbidden. Restart your Colab tunnel with "
+                                    '--http-host-header="localhost:11434".'
+                                )
+                            else:
+                                err_msg = f"Ollama HTTP {resp.status_code}: {raw_err[:300]}"
+                            await queue.put(("error", err_msg))
                             return
 
-                        msg = chunk.get("message") or {}
-                        native_think = msg.get("thinking") or ""
-                        raw_content = msg.get("content") or ""
-
-                        if native_think:
-                            full_thinking.append(native_think)
-                            yield sse_event("thinking", {"delta": native_think})
-
-                        if raw_content:
-                            inline_think, clean_content = parser.feed(raw_content)
-                            if inline_think:
-                                full_thinking.append(inline_think)
-                                yield sse_event("thinking", {"delta": inline_think})
-                            if clean_content:
-                                full_content.append(clean_content)
-                                yield sse_event("token", {"delta": clean_content})
-
-                        if chunk.get("done"):
-                            rem_think, rem_content = parser.flush()
-                            if rem_think:
-                                full_thinking.append(rem_think)
-                                yield sse_event("thinking", {"delta": rem_think})
-                            if rem_content:
-                                full_content.append(rem_content)
-                                yield sse_event("token", {"delta": rem_content})
-
-                            elapsed = round(time.perf_counter() - started_at, 2)
-                            eval_count = chunk.get("eval_count")
-                            eval_duration_ns = chunk.get("eval_duration")
-                            prompt_eval_count = chunk.get("prompt_eval_count")
-                            tok_per_sec = None
-                            if eval_count and eval_duration_ns:
-                                tok_per_sec = round(eval_count / (eval_duration_ns / 1e9), 1)
-                            metrics = {
-                                "model": active_model,
-                                "effort": payload.effort or "",
-                                "elapsed_sec": elapsed,
-                                "eval_count": eval_count,
-                                "prompt_eval_count": prompt_eval_count,
-                                "tokens_per_sec": tok_per_sec,
-                            }
-                            break
-
-        except httpx.ConnectError:
-            yield sse_event(
-                "error",
-                {
-                    "error": (
-                        f"Could not connect to {ollama_url}. "
-                        "Check that your Google Colab runtime and Cloudflare Tunnel are still running."
+                        async for line in resp.aiter_lines():
+                            if line.strip():
+                                await queue.put(("line", line))
+            except httpx.ConnectError:
+                await queue.put(
+                    (
+                        "error",
+                        f"Could not connect to {ollama_url}. Check that your Google Colab runtime and tunnel are still running.",
                     )
-                },
-            )
-            return
-        except httpx.TimeoutException:
-            yield sse_event(
-                "error",
-                {"error": "Connection to Colab timed out. Try testing the tunnel URL in Settings."},
-            )
-            return
-        except Exception as exc:
-            yield sse_event("error", {"error": f"Stream error: {exc}"})
-            return
+                )
+            except Exception as exc:
+                await queue.put(("error", f"Streaming error: {exc}"))
+            finally:
+                await queue.put(("eof", None))
+
+        pump_task = asyncio.create_task(pump_ollama())
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    kind, item = await asyncio.wait_for(queue.get(), timeout=6.0)
+                except asyncio.TimeoutError:
+                    # Send SSE heartbeat comment so proxies (localhost.run / Cloudflare) never drop idle streams
+                    yield ": keepalive\n\n"
+                    continue
+
+                if kind == "eof":
+                    break
+                if kind == "error":
+                    yield sse_event("error", {"error": str(item)})
+                    return
+
+                try:
+                    chunk = json.loads(item)
+                except json.JSONDecodeError:
+                    continue
+
+                if chunk.get("error"):
+                    yield sse_event("error", {"error": str(chunk["error"])})
+                    return
+
+                msg = chunk.get("message") or {}
+                native_think = msg.get("thinking") or ""
+                raw_content = msg.get("content") or ""
+
+                if native_think:
+                    full_thinking.append(native_think)
+                    yield sse_event("thinking", {"delta": native_think})
+
+                if raw_content:
+                    inline_think, clean_content = parser.feed(raw_content)
+                    if inline_think:
+                        full_thinking.append(inline_think)
+                        yield sse_event("thinking", {"delta": inline_think})
+                    if clean_content:
+                        full_content.append(clean_content)
+                        yield sse_event("token", {"delta": clean_content})
+
+                if chunk.get("done"):
+                    rem_think, rem_content = parser.flush()
+                    if rem_think:
+                        full_thinking.append(rem_think)
+                        yield sse_event("thinking", {"delta": rem_think})
+                    if rem_content:
+                        full_content.append(rem_content)
+                        yield sse_event("token", {"delta": rem_content})
+
+                    elapsed = round(time.perf_counter() - started_at, 2)
+                    eval_count = chunk.get("eval_count")
+                    eval_duration_ns = chunk.get("eval_duration")
+                    prompt_eval_count = chunk.get("prompt_eval_count")
+                    tok_per_sec = None
+                    if eval_count and eval_duration_ns:
+                        tok_per_sec = round(eval_count / (eval_duration_ns / 1e9), 1)
+                    metrics = {
+                        "model": active_model,
+                        "effort": payload.effort or "",
+                        "elapsed_sec": elapsed,
+                        "eval_count": eval_count,
+                        "prompt_eval_count": prompt_eval_count,
+                        "tokens_per_sec": tok_per_sec,
+                    }
+                    break
+        finally:
+            if not pump_task.done():
+                pump_task.cancel()
+                try:
+                    await pump_task
+                except (asyncio.CancelledError, Exception):
+                    pass
 
         final_content = "".join(full_content)
         final_thinking = "".join(full_thinking)
@@ -2110,7 +2128,6 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
     )
