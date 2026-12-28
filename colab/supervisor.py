@@ -1,0 +1,345 @@
+"""
+FROM — Google Colab All-in-One Backend + Ollama + Cloudflare Tunnel Supervisor.
+- Avoids duplicate processes and unnecessary model re-downloads.
+- Uses HTTP/2 Cloudflare tunnel with log file output (no PIPE deadlocks).
+- Waits for tunnel registration + DNS propagation before probing (avoids NXDOMAIN caching).
+- Strictly verifies /api/health (backend + Ollama + model_ready) before publishing to GitHub.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+import requests
+
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "").strip()
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
+REPO_DIR = os.environ.get("REPO_DIR", "/content/from-ai").strip()
+DATA_DIR = os.environ.get("FROM_DATA_DIR", "/content/drive/MyDrive/from-ai/data").strip()
+REQUIRED_MODELS = ["qwen3.5:9b-q4_K_M", "nomic-embed-text"]
+TUNNEL_LOG = "/tmp/cloudflared.log"
+URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+
+def log(msg: str) -> None:
+    print(f"[Supervisor] {msg}", flush=True)
+
+
+def is_http_ok(url: str, timeout: int = 5) -> bool:
+    try:
+        return requests.get(url, timeout=timeout).status_code == 200
+    except Exception:
+        return False
+
+
+def get_local_health() -> dict | None:
+    try:
+        r = requests.get("http://127.0.0.1:8000/api/health", timeout=6)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        return None
+    return None
+
+
+def ensure_ollama() -> None:
+    if is_http_ok("http://127.0.0.1:11434/api/tags", timeout=4):
+        return
+    env = os.environ.copy()
+    env["OLLAMA_HOST"] = "127.0.0.1:11434"
+    env["OLLAMA_ORIGINS"] = "*"
+    env["OLLAMA_FLASH_ATTENTION"] = "1"
+    env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
+    subprocess.Popen(
+        ["ollama", "serve"],
+        stdout=open("/tmp/ollama.log", "a"),
+        stderr=subprocess.STDOUT,
+        env=env,
+    )
+    for _ in range(35):
+        if is_http_ok("http://127.0.0.1:11434/api/tags", timeout=3):
+            log("Ollama server ready.")
+            return
+        time.sleep(1)
+    raise RuntimeError("Ollama server failed to start — check /tmp/ollama.log")
+
+
+def ensure_models() -> None:
+    resp = requests.get("http://127.0.0.1:11434/api/tags", timeout=10).json()
+    installed = {m.get("name") for m in resp.get("models", [])}
+    for model in REQUIRED_MODELS:
+        if not any(name and (name == model or name.startswith(model + ":")) for name in installed):
+            log(f"Pulling missing model: {model}...")
+            subprocess.run(["ollama", "pull", model], check=True)
+        else:
+            log(f"Model already present (skipping download): {model}")
+
+
+def ensure_backend() -> None:
+    if not is_http_ok("http://127.0.0.1:8000/api/health", timeout=4):
+        env = os.environ.copy()
+        env["FROM_DATA_DIR"] = DATA_DIR
+        env["PORT"] = "8000"
+        subprocess.Popen(
+            ["python3", "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", "8000"],
+            cwd=REPO_DIR,
+            stdout=open("/tmp/from_backend.log", "a"),
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+        for _ in range(30):
+            if is_http_ok("http://127.0.0.1:8000/api/health", timeout=3):
+                log("FROM FastAPI backend ready.")
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("FROM FastAPI backend failed to start — check /tmp/from_backend.log")
+
+    # Make sure DB settings point to local Colab Ollama (in case a stale tunnel URL was stored in Drive DB)
+    health = get_local_health()
+    if health and not health.get("ollama_connected"):
+        log("Local backend could not reach configured Ollama URL — resetting ollama_url to http://127.0.0.1:11434...")
+        try:
+            requests.post(
+                "http://127.0.0.1:8000/api/settings",
+                json={"ollama_url": "http://127.0.0.1:11434", "default_model": REQUIRED_MODELS[0]},
+                timeout=8,
+            )
+            health = get_local_health()
+        except Exception as exc:
+            log(f"Failed to update ollama_url setting: {exc}")
+
+    if not health or not (health.get("ok") and health.get("model_ready")):
+        log(f"Local /api/health not ready yet: {health}")
+
+
+def publish_endpoint_to_github(public_url: str) -> bool:
+    if not GITHUB_REPO or not GITHUB_TOKEN:
+        log("GITHUB_REPO or GITHUB_TOKEN not set — skipping GitHub sync.")
+        return False
+
+    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/colab_endpoint.json"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+    }
+    sha = None
+    cur = requests.get(api_url, headers=headers, params={"ref": GITHUB_BRANCH}, timeout=12)
+    if cur.status_code == 200:
+        sha = cur.json().get("sha")
+
+    payload_obj = {
+        "backend_url": public_url,
+        "model": REQUIRED_MODELS[0],
+        "status": "ready",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    encoded = base64.b64encode((json.dumps(payload_obj, indent=2) + "\n").encode("utf-8")).decode("ascii")
+    body: dict = {
+        "message": f"chore: update colab endpoint ({datetime.now(timezone.utc).strftime('%H:%M UTC')})",
+        "content": encoded,
+        "branch": GITHUB_BRANCH,
+    }
+    if sha:
+        body["sha"] = sha
+    put = requests.put(api_url, headers=headers, json=body, timeout=15)
+    if put.status_code in (200, 201):
+        log(f"Published verified endpoint to GitHub: {public_url}")
+        return True
+    log(f"GitHub publish error ({put.status_code}): {put.text[:260]}")
+    return False
+
+
+def stop_existing_tunnels() -> None:
+    subprocess.run(["pkill", "-f", "/tmp/cloudflared tunnel"], stderr=subprocess.DEVNULL)
+    time.sleep(1)
+
+
+def start_tunnel() -> tuple[subprocess.Popen, str | None, bool]:
+    """Starts cloudflared writing to a file (never PIPE) and waits for URL + edge registration."""
+    stop_existing_tunnels()
+    log_fh = open(TUNNEL_LOG, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [
+            "/tmp/cloudflared",
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            "http2",
+            "--url",
+            "http://127.0.0.1:8000",
+            "--http-host-header=localhost:8000",
+        ],
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+    )
+
+    url: str | None = None
+    registered = False
+    deadline = time.time() + 45
+
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        try:
+            content = open(TUNNEL_LOG, "r", encoding="utf-8", errors="ignore").read()
+        except Exception:
+            content = ""
+        if not url:
+            m = URL_RE.search(content)
+            if m:
+                url = m.group(0)
+                log(f"Tunnel URL allocated: {url} (waiting for Cloudflare edge registration...)")
+        if "Registered tunnel connection" in content:
+            registered = True
+            if url:
+                break
+        if "429 Too Many Requests" in content or "rate limit" in content.lower():
+            log("Cloudflare rate-limited quick tunnel creation; will back off before retrying.")
+            break
+        time.sleep(0.6)
+
+    if not url:
+        try:
+            tail = open(TUNNEL_LOG, "r", encoding="utf-8", errors="ignore").read()[-600:]
+            log(f"No tunnel URL found. cloudflared log tail:\n{tail}")
+        except Exception:
+            pass
+
+    return proc, url, registered
+
+
+def dns_ready_via_doh(host: str) -> bool:
+    """Checks Cloudflare 1.1.1.1 DoH so we don't poison Colab's local DNS cache with NXDOMAIN."""
+    try:
+        r = requests.get(
+            "https://1.1.1.1/dns-query",
+            params={"name": host, "type": "A"},
+            headers={"Accept": "application/dns-json"},
+            timeout=5,
+        )
+        data = r.json()
+        return data.get("Status") == 0 and bool(data.get("Answer"))
+    except Exception:
+        return True  # Proceed if DoH blocked
+
+
+def verify_public_health(public_url: str) -> tuple[bool, str]:
+    """Waits for Cloudflare DoH propagation, then verifies end-to-end /api/health."""
+    host = urlparse(public_url).hostname or ""
+    if host:
+        for _ in range(15):
+            if dns_ready_via_doh(host):
+                break
+            time.sleep(2)
+    # Small cushion for Colab's own resolver after 1.1.1.1 sees the record
+    time.sleep(4)
+
+    last_err = "unknown error"
+    for attempt in range(1, 9):
+        try:
+            r = requests.get(f"{public_url}/api/health", timeout=8)
+            if r.status_code == 200:
+                h = r.json()
+                if h.get("ok") and h.get("model_ready"):
+                    return True, "ok"
+                last_err = f"health not ready: {h}"
+            else:
+                last_err = f"HTTP {r.status_code}: {r.text[:160]}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        log(f"Public health check {attempt}/8 pending ({last_err})")
+        time.sleep(5)
+    return False, last_err
+
+
+def main() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    ensure_ollama()
+    ensure_models()
+    ensure_backend()
+
+    local_h = get_local_health()
+    log(f"Verified local /api/health: {local_h}")
+
+    tunnel_proc: subprocess.Popen | None = None
+    active_url: str | None = None
+    consecutive_failures = 0
+    backoff_sec = 20
+
+    def handle_sig(_sig, _frame):
+        stop_existing_tunnels()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    while True:
+        try:
+            ensure_ollama()
+            ensure_backend()
+
+            proc_dead = tunnel_proc is None or tunnel_proc.poll() is not None
+            health_ok = False
+            if active_url and not proc_dead:
+                try:
+                    h = requests.get(f"{active_url}/api/health", timeout=10).json()
+                    health_ok = bool(h.get("ok") and h.get("model_ready"))
+                except Exception:
+                    health_ok = False
+
+            if proc_dead or not active_url:
+                need_new_tunnel = True
+            elif not health_ok:
+                consecutive_failures += 1
+                log(f"Tunnel health check failed ({consecutive_failures}/2) for {active_url}")
+                need_new_tunnel = consecutive_failures >= 2
+            else:
+                consecutive_failures = 0
+                need_new_tunnel = False
+
+            if need_new_tunnel:
+                log("Launching fresh Cloudflare tunnel...")
+                tunnel_proc, new_url, registered = start_tunnel()
+                if new_url and registered:
+                    log("Cloudflare edge registered — verifying end-to-end /api/health...")
+                    ok, reason = verify_public_health(new_url)
+                    if ok:
+                        active_url = new_url
+                        consecutive_failures = 0
+                        backoff_sec = 20
+                        publish_endpoint_to_github(active_url)
+                        log("READY! Your Vercel FROM app will auto-connect within seconds.")
+                    else:
+                        log(f"Tunnel verification failed ({reason}); retrying after {backoff_sec}s...")
+                        active_url = None
+                        time.sleep(backoff_sec)
+                        backoff_sec = min(90, backoff_sec + 15)
+                        continue
+                else:
+                    log(f"Tunnel failed to register; backing off {backoff_sec}s before retry...")
+                    active_url = None
+                    time.sleep(backoff_sec)
+                    backoff_sec = min(120, backoff_sec + 20)
+                    continue
+        except KeyboardInterrupt:
+            log("Supervisor stopped by user.")
+            stop_existing_tunnels()
+            break
+        except Exception as exc:
+            log(f"Error: {exc}")
+
+        time.sleep(20)
+
+
+if __name__ == "__main__":
+    main()
