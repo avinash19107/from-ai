@@ -379,20 +379,22 @@ def probe_public_health_json(public_url: str, resolved_ip: str | None = None, ti
 
 
 def verify_public_health(public_url: str) -> tuple[bool, str, str | None]:
-    """Waits for Cloudflare DoH DNS propagation, then strictly verifies end-to-end TLS /api/health."""
+    """Waits for DNS propagation (1.1.1.1 DoH for trycloudflare), then strictly verifies end-to-end TLS /api/health."""
     host = urlparse(public_url).hostname or ""
     resolved_ip: str | None = None
-    if host:
-        for _ in range(15):
+    if host.endswith(".trycloudflare.com"):
+        for _ in range(8):
             resolved_ip = resolve_ip_via_doh(host)
             if resolved_ip:
                 log(f"DNS propagated via 1.1.1.1 ({host} -> {resolved_ip})")
                 break
             time.sleep(2)
+        if not resolved_ip:
+            return False, f"Cloudflare quick-tunnel DNS did not propagate for {host} (NXDOMAIN on 1.1.1.1)", None
     time.sleep(2)
 
     last_err = "unknown error"
-    for attempt in range(1, 9):
+    for attempt in range(1, 7):
         h, err = probe_public_health_json(public_url, resolved_ip=resolved_ip, timeout=8)
         if h is not None:
             if h.get("ok") and h.get("model_ready"):
@@ -400,8 +402,8 @@ def verify_public_health(public_url: str) -> tuple[bool, str, str | None]:
             last_err = f"health not ready: {h}"
         else:
             last_err = err
-        log(f"Public health check {attempt}/8 pending ({last_err})")
-        time.sleep(4)
+        log(f"Public health check {attempt}/6 pending ({last_err})")
+        time.sleep(3)
     return False, last_err, resolved_ip
 
 
@@ -452,29 +454,32 @@ def main() -> None:
             if need_new_tunnel:
                 log("Launching fresh Cloudflare tunnel...")
                 tunnel_proc, new_url, registered = start_tunnel()
+                ok, reason, ip = (False, "tunnel failed to register", None)
                 if new_url and registered:
-                    log("Cloudflare edge registered — verifying end-to-end /api/health...")
+                    log("Tunnel edge registered — verifying end-to-end /api/health...")
                     ok, reason, ip = verify_public_health(new_url)
-                    if ok:
-                        active_url = new_url
-                        active_ip = ip
-                        consecutive_failures = 0
-                        backoff_sec = 20
-                        publish_endpoint_to_github(active_url)
-                        log("READY! Your Vercel FROM app will auto-connect within seconds.")
-                    else:
-                        log(f"Tunnel verification failed ({reason}); retrying after {backoff_sec}s...")
-                        active_url = None
-                        active_ip = None
-                        time.sleep(backoff_sec)
-                        backoff_sec = min(90, backoff_sec + 15)
-                        continue
+
+                # If Cloudflare quick tunnel failed (429 or NXDOMAIN), immediately fail over to localhost.run HTTPS!
+                if not ok and (not new_url or new_url.endswith(".trycloudflare.com")):
+                    log(f"Cloudflare quick tunnel unavailable ({reason}) — switching immediately to localhost.run HTTPS...")
+                    tunnel_proc, new_url, registered = start_fallback_ssh_tunnel()
+                    if new_url and registered:
+                        log("Fallback tunnel registered — verifying end-to-end /api/health...")
+                        ok, reason, ip = verify_public_health(new_url)
+
+                if ok and new_url:
+                    active_url = new_url
+                    active_ip = ip
+                    consecutive_failures = 0
+                    backoff_sec = 20
+                    publish_endpoint_to_github(active_url)
+                    log("READY! Your Vercel FROM app will auto-connect within seconds.")
                 else:
-                    log(f"Tunnel failed to register; backing off {backoff_sec}s before retry...")
+                    log(f"Tunnel verification failed ({reason}); retrying after {backoff_sec}s...")
                     active_url = None
                     active_ip = None
                     time.sleep(backoff_sec)
-                    backoff_sec = min(120, backoff_sec + 20)
+                    backoff_sec = min(90, backoff_sec + 15)
                     continue
         except KeyboardInterrupt:
             log("Supervisor stopped by user.")
