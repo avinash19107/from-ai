@@ -1079,6 +1079,109 @@ async def list_models() -> Dict[str, Any]:
         }
 
 
+_OPENROUTER_CACHE: Dict[str, Any] = {"at": 0.0, "models": []}
+_OPENROUTER_FALLBACK_FREE = [
+    {"raw_id": "openrouter/free", "name": "Auto Free", "tag": "Cloud"},
+    {"raw_id": "google/gemma-4-31b-it:free", "name": "Gemma 4 31B", "tag": "Cloud"},
+    {"raw_id": "nvidia/nemotron-3-ultra-550b-a55b:free", "name": "Nemotron 3 Ultra", "tag": "Cloud"},
+    {"raw_id": "z-ai/glm-5.3:free", "name": "GLM 5.3", "tag": "Cloud"},
+    {"raw_id": "google/gemma-4-26b-a4b-it:free", "name": "Gemma 4 26B", "tag": "Cloud"},
+]
+
+
+def get_openrouter_api_key() -> str:
+    return os.environ.get("OPENROUTER_API_KEY", "").strip()
+
+
+def format_openrouter_label(raw_id: str, api_name: str = "") -> str:
+    if raw_id == "openrouter/free":
+        return "Auto Free"
+    if api_name:
+        cleaned = re.sub(r"^[^:]+:\s*", "", api_name)
+        cleaned = re.sub(r"\s*\(free\)\s*$", "", cleaned, flags=re.IGNORECASE).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if 2 <= len(cleaned) <= 28:
+            return cleaned
+    slug = re.sub(r":free$", "", raw_id.split("/")[-1], flags=re.IGNORECASE)
+    return " ".join(w.capitalize() for w in re.split(r"[-_]+", slug) if w)[:26]
+
+
+async def get_openrouter_models() -> Dict[str, Any]:
+    api_key = get_openrouter_api_key()
+    if not api_key:
+        return {"enabled": False, "models": []}
+
+    custom_raw = os.environ.get("OPENROUTER_MODELS", "").strip()
+    if custom_raw:
+        items = []
+        for raw_id in [s.strip() for s in custom_raw.split(",") if s.strip()]:
+            items.append(
+                {
+                    "id": f"or:{raw_id}",
+                    "raw_id": raw_id,
+                    "name": format_openrouter_label(raw_id),
+                    "tag": "Cloud" if raw_id.endswith(":free") else "Pro",
+                }
+            )
+        return {"enabled": True, "models": items}
+
+    now = time.time()
+    if _OPENROUTER_CACHE["models"] and (now - _OPENROUTER_CACHE["at"] < 600):
+        return {"enabled": True, "models": _OPENROUTER_CACHE["models"]}
+
+    priority = [
+        "google/gemma-4-31b-it:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "z-ai/glm-5.3:free",
+        "prime-intellect/intellect-4:free",
+        "nvidia/nemotron-3.5-super-vl:free",
+        "google/gemma-4-26b-a4b-it:free",
+        "openrouter/free",
+    ]
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.get("https://openrouter.ai/api/v1/models")
+        if resp.status_code == 200:
+            data = resp.json().get("data", [])
+            free = [
+                m
+                for m in data
+                if m.get("id")
+                and not str(m["id"]).startswith("~")
+                and not re.search(r"(embed|bge-|minilm|rerank|toolcall)", str(m["id"]), re.I)
+                and (str(m["id"]) == "openrouter/free" or str(m["id"]).endswith(":free"))
+            ]
+            free.sort(
+                key=lambda m: priority.index(str(m["id"])) if str(m["id"]) in priority else 999
+            )
+            items = [
+                {
+                    "id": f"or:{m['id']}",
+                    "raw_id": str(m["id"]),
+                    "name": format_openrouter_label(str(m["id"]), str(m.get("name", ""))),
+                    "tag": "Cloud",
+                }
+                for m in free[:8]
+            ]
+            if items:
+                _OPENROUTER_CACHE["at"] = now
+                _OPENROUTER_CACHE["models"] = items
+                return {"enabled": True, "models": items}
+    except Exception:
+        pass
+
+    fallback = [
+        {"id": f"or:{m['raw_id']}", "raw_id": m["raw_id"], "name": m["name"], "tag": m["tag"]}
+        for m in _OPENROUTER_FALLBACK_FREE
+    ]
+    return {"enabled": True, "models": fallback}
+
+
+@app.get("/api/openrouter/models")
+async def api_list_openrouter_models() -> Dict[str, Any]:
+    return await get_openrouter_models()
+
+
 @app.post("/api/models/pull")
 async def pull_model(payload: PullModelRequest, request: Request) -> StreamingResponse:
     settings = get_all_settings()
@@ -1733,14 +1836,14 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
                 parsed_chunks.append(cd)
             chunks_by_doc[d["id"]] = parsed_chunks
 
-    # Smart Model / Effort Routing
+    # Smart Model / Effort Routing (skip when user explicitly picked an OpenRouter cloud model)
     routed_model, routed_think, route_reason = route_request(
         user_text=latest_user_text,
         default_model=active_model,
         fast_model=fast_model,
         effort=effort,
         has_docs=bool(conv_docs),
-        smart_routing_enabled=smart_routing_enabled,
+        smart_routing_enabled=smart_routing_enabled and not active_model.lower().startswith("or:"),
     )
     active_model = routed_model
     if effort == "low":
@@ -1767,7 +1870,10 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
     )
     use_vision = False
     if doc_images_b64:
-        use_vision = await model_supports_vision(ollama_url, active_model)
+        if active_model.lower().startswith("or:"):
+            use_vision = bool(re.search(r"(vl|vision|gemma-4|gemini|gpt-4|claude|omni)", active_model, re.I))
+        else:
+            use_vision = await model_supports_vision(ollama_url, active_model)
     requested_file_fmt = detect_requested_output_format(latest_user_text)
 
     # Run callable agent tools (/web, /cve, /ip, /calc or automatic CVE/web lookup)
@@ -1882,6 +1988,9 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
                 entry["images"] = doc_images_b64[:4]
             ollama_messages.append(entry)
 
+        is_openrouter = active_model.lower().startswith("or:")
+        openrouter_model_id = active_model[3:].strip() if is_openrouter else ""
+
         ollama_body: Dict[str, Any] = {
             "model": active_model,
             "messages": ollama_messages,
@@ -1900,6 +2009,120 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
 
         timeout = httpx.Timeout(connect=20.0, read=None, write=30.0, pool=20.0)
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+        async def pump_openrouter() -> None:
+            api_key = get_openrouter_api_key()
+            if not api_key:
+                await queue.put(("error", "OpenRouter API key is not configured on this server."))
+                await queue.put(("eof", None))
+                return
+
+            or_messages: List[Dict[str, Any]] = []
+            for m_entry in ollama_messages:
+                imgs = m_entry.get("images") or []
+                if imgs:
+                    parts: List[Dict[str, Any]] = [{"type": "text", "text": m_entry.get("content", "")}]
+                    for b64 in imgs:
+                        parts.append(
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                        )
+                    or_messages.append({"role": m_entry["role"], "content": parts})
+                else:
+                    or_messages.append({"role": m_entry["role"], "content": m_entry.get("content", "")})
+
+            or_body: Dict[str, Any] = {
+                "model": openrouter_model_id or "openrouter/free",
+                "messages": or_messages,
+                "stream": True,
+                "temperature": base_temp,
+                "top_p": float(settings.get("top_p", "0.9")),
+            }
+            if force_json_output:
+                or_body["response_format"] = {"type": "json_object"}
+
+            or_eval_count = 0
+            try:
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                    async with client.stream(
+                        "POST",
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {api_key}",
+                            "Content-Type": "application/json",
+                            "HTTP-Referer": "https://from-ai.vercel.app",
+                            "X-Title": "FROM",
+                        },
+                        json=or_body,
+                    ) as resp:
+                        if resp.status_code != 200:
+                            raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                            try:
+                                parsed_err = json.loads(raw_err)
+                                msg_err = (parsed_err.get("error") or {}).get("message") or raw_err[:240]
+                            except Exception:
+                                msg_err = raw_err[:240]
+                            await queue.put(("error", f"Model HTTP {resp.status_code}: {msg_err}"))
+                            return
+
+                        async for raw_line in resp.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or line.startswith(":") or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                parsed = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if parsed.get("error"):
+                                err_obj = parsed["error"]
+                                msg_err = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                                await queue.put(("error", str(msg_err)))
+                                return
+                            choices = parsed.get("choices") or []
+                            delta = (choices[0].get("delta") or {}) if choices else {}
+                            reasoning = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                            content_delta = delta.get("content") or ""
+                            usage = parsed.get("usage") or {}
+                            if usage.get("completion_tokens"):
+                                or_eval_count = int(usage["completion_tokens"])
+                            elif content_delta:
+                                or_eval_count += max(1, len(content_delta) // 4)
+                            if reasoning or content_delta:
+                                await queue.put(
+                                    (
+                                        "line",
+                                        json.dumps(
+                                            {
+                                                "message": {
+                                                    "thinking": reasoning,
+                                                    "content": content_delta,
+                                                },
+                                                "done": False,
+                                            }
+                                        ),
+                                    )
+                                )
+
+                elapsed_ns = int(max(0.05, time.perf_counter() - started_at) * 1e9)
+                await queue.put(
+                    (
+                        "line",
+                        json.dumps(
+                            {
+                                "message": {"content": ""},
+                                "done": True,
+                                "eval_count": or_eval_count or None,
+                                "eval_duration": elapsed_ns if or_eval_count else None,
+                            }
+                        ),
+                    )
+                )
+            except Exception as exc:
+                await queue.put(("error", f"Cloud model error: {exc}"))
+            finally:
+                await queue.put(("eof", None))
 
         async def pump_ollama() -> None:
             try:
@@ -1934,7 +2157,7 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
             finally:
                 await queue.put(("eof", None))
 
-        pump_task = asyncio.create_task(pump_ollama())
+        pump_task = asyncio.create_task(pump_openrouter() if is_openrouter else pump_ollama())
         try:
             while True:
                 if await request.is_disconnected():
@@ -2092,13 +2315,14 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
 
             # Non-blocking background cross-chat memory extraction
             if memory_enabled and final_content and not payload.regenerate:
+                bg_model = settings.get("default_model", DEFAULT_MODEL) if is_openrouter else active_model
                 task = asyncio.create_task(
                     extract_memories_background(
                         payload.conversation_id,
                         latest_user_text,
                         final_content,
                         ollama_url,
-                        active_model,
+                        bg_model,
                     )
                 )
                 _BACKGROUND_TASKS.add(task)
