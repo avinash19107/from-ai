@@ -28,7 +28,9 @@ REPO_DIR = os.environ.get("REPO_DIR", "/content/from-ai").strip()
 DATA_DIR = os.environ.get("FROM_DATA_DIR", "/content/drive/MyDrive/from-ai/data").strip()
 REQUIRED_MODELS = ["qwen3.5:9b-q4_K_M", "nomic-embed-text"]
 TUNNEL_LOG = "/tmp/cloudflared.log"
+FALLBACK_TUNNEL_LOG = "/tmp/fallback_tunnel.log"
 URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+LHR_URL_RE = re.compile(r"https://[a-zA-Z0-9.-]+\.lhr\.life")
 
 
 def log(msg: str) -> None:
@@ -162,11 +164,58 @@ def publish_endpoint_to_github(public_url: str) -> bool:
 
 def stop_existing_tunnels() -> None:
     subprocess.run(["pkill", "-f", "/tmp/cloudflared tunnel"], stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-f", "nokey@localhost.run"], stderr=subprocess.DEVNULL)
     time.sleep(1)
 
 
-def start_tunnel() -> tuple[subprocess.Popen, str | None, bool]:
-    """Starts cloudflared writing to a file (never PIPE) and waits for URL + edge registration."""
+def start_fallback_ssh_tunnel() -> tuple[subprocess.Popen | None, str | None, bool]:
+    """Fallback HTTPS tunnel via localhost.run (zero signup, no interstitial page) when Cloudflare returns 429."""
+    stop_existing_tunnels()
+    log("Cloudflare quick tunnel rate-limited (429) — launching instant HTTPS fallback tunnel (localhost.run)...")
+    log_fh = open(FALLBACK_TUNNEL_LOG, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [
+            "ssh",
+            "-T",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "ExitOnForwardFailure=yes",
+            "-R", "80:127.0.0.1:8000",
+            "nokey@localhost.run",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+    )
+    url: str | None = None
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        try:
+            content = open(FALLBACK_TUNNEL_LOG, "r", encoding="utf-8", errors="ignore").read()
+        except Exception:
+            content = ""
+        m = LHR_URL_RE.search(content)
+        if m:
+            url = m.group(0)
+            log(f"Fallback HTTPS tunnel ready: {url}")
+            return proc, url, True
+        time.sleep(0.5)
+
+    try:
+        tail = open(FALLBACK_TUNNEL_LOG, "r", encoding="utf-8", errors="ignore").read()[-500:]
+        log(f"Fallback tunnel failed to start. Log tail:\n{tail}")
+    except Exception:
+        pass
+    return proc, None, False
+
+
+def start_tunnel() -> tuple[subprocess.Popen | None, str | None, bool]:
+    """Starts cloudflared (primary) and falls back to localhost.run if Cloudflare rate-limits (429)."""
     stop_existing_tunnels()
     log_fh = open(TUNNEL_LOG, "w", encoding="utf-8")
     proc = subprocess.Popen(
@@ -186,6 +235,7 @@ def start_tunnel() -> tuple[subprocess.Popen, str | None, bool]:
 
     url: str | None = None
     registered = False
+    rate_limited = False
     deadline = time.time() + 45
 
     while time.time() < deadline:
@@ -204,10 +254,13 @@ def start_tunnel() -> tuple[subprocess.Popen, str | None, bool]:
             registered = True
             if url:
                 break
-        if "429 Too Many Requests" in content or "rate limit" in content.lower():
-            log("Cloudflare rate-limited quick tunnel creation; will back off before retrying.")
+        if "429" in content or "rate limit" in content.lower():
+            rate_limited = True
             break
         time.sleep(0.6)
+
+    if rate_limited:
+        return start_fallback_ssh_tunnel()
 
     if not url:
         try:
@@ -215,6 +268,7 @@ def start_tunnel() -> tuple[subprocess.Popen, str | None, bool]:
             log(f"No tunnel URL found. cloudflared log tail:\n{tail}")
         except Exception:
             pass
+        return start_fallback_ssh_tunnel()
 
     return proc, url, registered
 
