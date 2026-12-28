@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 
 const VERT = `
   attribute vec2 aPos;
@@ -431,7 +431,7 @@ interface FBO {
   h: number;
 }
 
-export default function GargantuaBackground({
+const GargantuaBackground = memo(function GargantuaBackground({
   dimmed = false,
   sidebarOpen = false,
 }: {
@@ -441,6 +441,8 @@ export default function GargantuaBackground({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sidebarOpenRef = useRef(sidebarOpen);
   sidebarOpenRef.current = sidebarOpen;
+  const dimmedRef = useRef(dimmed);
+  dimmedRef.current = dimmed;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -635,20 +637,43 @@ export default function GargantuaBackground({
     let raf = 0;
     let elapsed = 4.2;
     let lastNow = performance.now();
+    let lastRenderNow = 0;
     let frameTimeAccum = 0;
     let frameSamples = 0;
     let cooldownFrames = 30;
 
     resize(true);
 
+    const scheduleFrame = () => {
+      if (!alive || document.hidden) return;
+      raf = requestAnimationFrame(frame);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+      } else {
+        lastNow = performance.now();
+        lastRenderNow = 0;
+        scheduleFrame();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     const frame = (now: number) => {
       if (!alive) return;
-      raf = requestAnimationFrame(frame);
+      raf = 0;
+      if (document.hidden) return;
+      scheduleFrame();
 
-      if (document.hidden) {
-        lastNow = now;
+      // Throttle dimmed background behind active messages to ~30fps for silky 60fps scrolling & lower GPU power
+      if (dimmedRef.current && lastRenderNow > 0 && now - lastRenderNow < 32) {
         return;
       }
+      lastRenderNow = now;
 
       const rawDtMs = now - lastNow;
       lastNow = now;
@@ -742,11 +767,12 @@ export default function GargantuaBackground({
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     };
 
-    raf = requestAnimationFrame(frame);
+    scheduleFrame();
 
     return () => {
       alive = false;
       cancelAnimationFrame(raf);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pointermove', onPointerMove);
       document.documentElement.removeEventListener('mouseleave', onMouseLeave);
       window.removeEventListener('resize', onResize);
@@ -767,4 +793,6 @@ export default function GargantuaBackground({
       aria-hidden="true"
     />
   );
-}
+});
+
+export default GargantuaBackground;

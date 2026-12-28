@@ -665,6 +665,11 @@ body,
   gap: 24px;
 }
 
+.msg-row {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 110px;
+}
+
 .msg-row--user {
   display: flex;
   justify-content: flex-end;

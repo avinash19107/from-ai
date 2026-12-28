@@ -47,7 +47,7 @@ function extractText(node: ReactNode): string {
   return '';
 }
 
-function CodeBlock({
+const CodeBlock = React.memo(function CodeBlock({
   className,
   children,
 }: {
@@ -155,40 +155,46 @@ function CodeBlock({
       ) : null}
     </div>
   );
-}
+});
 
-export default function MarkdownView({ content }: { content: string }) {
+const REMARK_PLUGINS = [remarkGfm];
+const REHYPE_PLUGINS = [[rehypeHighlight, { detect: true, ignoreMissing: true }] as const];
+const MARKDOWN_COMPONENTS: React.ComponentProps<typeof ReactMarkdown>['components'] = {
+  pre({ children }) {
+    return <>{children}</>;
+  },
+  code({ className, children, ...props }) {
+    const isBlock = Boolean(className) || String(children).includes('\n');
+    if (isBlock) {
+      return <CodeBlock className={className}>{children}</CodeBlock>;
+    }
+    return (
+      <code className="md-inline-code" {...props}>
+        {children}
+      </code>
+    );
+  },
+  a({ href, children }) {
+    return (
+      <a href={href} target="_blank" rel="noreferrer">
+        {children}
+      </a>
+    );
+  },
+};
+
+const MarkdownView = React.memo(function MarkdownView({ content }: { content: string }) {
   return (
     <div className="md-body">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
-        components={{
-          pre({ children }) {
-            return <>{children}</>;
-          },
-          code({ className, children, ...props }) {
-            const isBlock = Boolean(className) || String(children).includes('\n');
-            if (isBlock) {
-              return <CodeBlock className={className}>{children}</CodeBlock>;
-            }
-            return (
-              <code className="md-inline-code" {...props}>
-                {children}
-              </code>
-            );
-          },
-          a({ href, children }) {
-            return (
-              <a href={href} target="_blank" rel="noreferrer">
-                {children}
-              </a>
-            );
-          },
-        }}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS as never}
+        components={MARKDOWN_COMPONENTS}
       >
         {content}
       </ReactMarkdown>
     </div>
   );
-}
+});
+
+export default MarkdownView;

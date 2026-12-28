@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import {
   Attachment01Icon,
@@ -28,13 +28,12 @@ import PromptBar, {
 import PeekRating from './components/reactbits/PeekRating';
 import ThoughtLine from './components/reactbits/ThoughtLine';
 
-import MarkdownView from './components/MarkdownView';
 import GargantuaBackground from './components/GargantuaBackground';
-import { parseSavedModels, SettingsModal } from './components/Modals';
 import { api, streamChat } from './api';
 import {
   fetchGitHubEndpoint,
   getApiBase,
+  getCachedApiBase,
   isLocalHost,
   loadCloudSyncConfig,
   probeBackendHealth,
@@ -50,9 +49,43 @@ import type {
   ConversationSummary,
   GeneratedFileItem,
   MemoryItem,
-  Preset,
+  SavedModel,
   UploadedDocument,
 } from './types';
+
+const MarkdownView = lazy(() => import('./components/MarkdownView'));
+const SettingsModal = lazy(() =>
+  import('./components/Modals').then(m => ({ default: m.SettingsModal }))
+);
+
+function parseSavedModels(raw?: string): SavedModel[] {
+  try {
+    if (!raw) return [{ name: 'qwen3.5:9b-q4_K_M', tag: 'Primary' }];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter(item => item && typeof item.name === 'string' && item.name.trim())
+        .map(item => ({ name: item.name.trim(), tag: String(item.tag || 'Custom').trim() }));
+    }
+  } catch {
+    /* ignore */
+  }
+  return [{ name: 'qwen3.5:9b-q4_K_M', tag: 'Primary' }];
+}
+
+const CONV_CACHE_KEY = 'from-cached-conversations';
+function loadCachedConversations(): ConversationSummary[] {
+  try {
+    const raw = sessionStorage.getItem(CONV_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as ConversationSummary[];
+    }
+  } catch {
+    /* ignore */
+  }
+  return [];
+}
 
 const DEFAULT_SETTINGS: AppSettings = {
   ollama_url: 'http://127.0.0.1:11434',
@@ -195,8 +228,7 @@ function expandSlashCommand(text: string): string {
 
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [presets, setPresets] = useState<Preset[]>([]);
-  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [conversations, setConversations] = useState<ConversationSummary[]>(() => loadCachedConversations());
   const [activeConv, setActiveConv] = useState<ConversationDetail | null>(null);
   const [availableModels, setAvailableModels] = useState<string[]>([DEFAULT_SETTINGS.default_model]);
   const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_SETTINGS.default_model);
@@ -272,29 +304,39 @@ export default function App() {
     }
   }, []);
 
+  // Preload MarkdownView chunk silently during idle right after initial paint
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      import('./components/MarkdownView').catch(() => {});
+    }, 350);
+    return () => window.clearTimeout(id);
+  }, []);
+
   const loadConversations = useCallback(async () => {
     const res = await api.listConversations();
     setConversations(res.conversations);
+    try {
+      sessionStorage.setItem(CONV_CACHE_KEY, JSON.stringify(res.conversations.slice(0, 40)));
+    } catch {
+      /* ignore */
+    }
     return res.conversations;
   }, []);
 
   const bootstrapFromBackend = useCallback(async () => {
     try {
-      const [presetsRes, settingsRes, convRes, memRes] = await Promise.all([
-        api.getPresets(),
+      const [settingsRes, convRes] = await Promise.all([
         api.getSettings(),
         api.listConversations(),
-        api.listMemories().catch(() => ({ memories: [] })),
       ]);
-      setPresets(presetsRes.presets);
       setSettings(settingsRes.settings);
-      setMemories(memRes.memories);
       setSelectedModel(prev => prev || settingsRes.settings.default_model || DEFAULT_SETTINGS.default_model);
       setConversations(convRes.conversations);
-      setActiveConv(curr => {
-        if (curr) return curr; // Preserve active conversation across reconnections!
-        return curr;
-      });
+      try {
+        sessionStorage.setItem(CONV_CACHE_KEY, JSON.stringify(convRes.conversations.slice(0, 40)));
+      } catch {
+        /* ignore */
+      }
       if (convRes.conversations.length > 0) {
         setActiveConv(curr => {
           if (curr) return curr;
@@ -304,6 +346,8 @@ export default function App() {
           return curr;
         });
       }
+      // Load long-term memories lazily in background (non-blocking)
+      api.listMemories().then(memRes => setMemories(memRes.memories)).catch(() => {});
     } catch (err) {
       console.error('Bootstrap failed:', err);
     }
@@ -337,16 +381,41 @@ export default function App() {
         setRecoveryNote('Connecting…');
       }
 
+      const cachedBase = !localMode && !isRetry ? getCachedApiBase() : '';
+      const ghPromise = cfg.githubRepo
+        ? fetchGitHubEndpoint(cfg.githubRepo, cfg.githubBranch)
+        : Promise.resolve(null);
+
+      // Fast parallel startup: probe cached endpoint immediately while GitHub fetches in parallel!
+      if (cachedBase && !cfg.manualBackendUrl) {
+        const cachedReport = await probeBackendHealth(cachedBase, 4500);
+        if (cachedReport.ok) {
+          const wasOffline = !connectedRef.current;
+          setApiBase(cachedBase);
+          connectedRef.current = true;
+          setConnected(true);
+          setRecoveryPhase('connected');
+          setLatencyMs(cachedReport.latency_ms ?? null);
+          setConnectionError('');
+          setRecoveryNote('Online');
+          if (cachedReport.models.length > 0) setAvailableModels(cachedReport.models);
+          retryAttemptsRef.current = 0;
+          openedColabForOutageRef.current = false;
+          if (!bootstrappedRef.current || wasOffline) {
+            bootstrappedRef.current = true;
+            await bootstrapFromBackend();
+          }
+          return true;
+        }
+      }
+
       const candidates: string[] = [];
       if (localMode) candidates.push('');
       if (cfg.manualBackendUrl) candidates.push(cfg.manualBackendUrl);
 
-      // Always check GitHub colab_endpoint.json when repo is configured (especially on Vercel or retry!)
-      if (cfg.githubRepo) {
-        const ep = await fetchGitHubEndpoint(cfg.githubRepo, cfg.githubBranch);
-        if (ep?.backend_url && !candidates.includes(ep.backend_url)) {
-          candidates.unshift(ep.backend_url);
-        }
+      const ep = await ghPromise;
+      if (ep?.backend_url && !candidates.includes(ep.backend_url)) {
+        candidates.unshift(ep.backend_url);
       }
       if (!localMode && !candidates.length) {
         connectedRef.current = false;
@@ -768,6 +837,45 @@ export default function App() {
     abortRef.current = controller;
 
     let realAsstId = tempAsstId;
+    // Coalesce high-frequency SSE chunks to at most 1 React commit per animation frame (~60fps)
+    let pendingThinking = '';
+    let pendingContent = '';
+    let flushRafId = 0;
+
+    const flushStreamBuffers = () => {
+      if (flushRafId) {
+        cancelAnimationFrame(flushRafId);
+        flushRafId = 0;
+      }
+      if (!pendingThinking && !pendingContent) return;
+      const addThink = pendingThinking;
+      const addContent = pendingContent;
+      pendingThinking = '';
+      pendingContent = '';
+      setActiveConv(prev => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          messages: prev.messages.map(m =>
+            m.id === realAsstId
+              ? {
+                  ...m,
+                  thinking: addThink ? m.thinking + addThink : m.thinking,
+                  content: addContent ? m.content + addContent : m.content,
+                  thinkingDone: addContent ? true : m.thinkingDone,
+                }
+              : m
+          ),
+        };
+      });
+    };
+
+    const scheduleStreamFlush = () => {
+      if (!flushRafId) {
+        flushRafId = requestAnimationFrame(flushStreamBuffers);
+      }
+    };
+
     try {
       await streamChat(
         {
@@ -813,28 +921,15 @@ export default function App() {
             showToast(`Compacted ${info.folded_count} earlier turns into memory`);
           },
           onThinking: delta => {
-            setActiveConv(prev => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                messages: prev.messages.map(m =>
-                  m.id === realAsstId ? { ...m, thinking: m.thinking + delta, thinkingDone: false } : m
-                ),
-              };
-            });
+            pendingThinking += delta;
+            scheduleStreamFlush();
           },
           onToken: delta => {
-            setActiveConv(prev => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                messages: prev.messages.map(m =>
-                  m.id === realAsstId ? { ...m, content: m.content + delta, thinkingDone: true } : m
-                ),
-              };
-            });
+            pendingContent += delta;
+            scheduleStreamFlush();
           },
           onFilesGenerated: data => {
+            flushStreamBuffers();
             setActiveConv(prev => {
               if (!prev) return prev;
               return {
@@ -853,6 +948,7 @@ export default function App() {
             showToast(`Generated ${data.files.map(f => f.filename).join(', ')}`);
           },
           onRefined: data => {
+            flushStreamBuffers();
             setActiveConv(prev =>
               prev
                 ? {
@@ -866,6 +962,7 @@ export default function App() {
             showToast('2-pass self-critique verified & hardened code');
           },
           onDone: data => {
+            flushStreamBuffers();
             setConnected(true);
             setActiveConv(prev => {
               if (!prev) return prev;
@@ -880,6 +977,7 @@ export default function App() {
             });
           },
           onError: errMsg => {
+            flushStreamBuffers();
             setActiveConv(prev => {
               if (!prev) return prev;
               return {
@@ -894,6 +992,7 @@ export default function App() {
         controller.signal
       );
     } catch (err) {
+      flushStreamBuffers();
       if ((err as Error).name !== 'AbortError') {
         setActiveConv(prev => {
           if (!prev) return prev;
@@ -1015,7 +1114,7 @@ export default function App() {
   }, [settings.num_ctx, effort]);
 
   const contextItems = useMemo<ContextItem[]>(() => {
-    const sysPrompt = activeConv?.system_prompt || presets[0]?.system_prompt || '';
+    const sysPrompt = activeConv?.system_prompt || '';
     const instructionsTokens = estimateTokens(sysPrompt);
     const msgs = activeConv?.messages || [];
     const summarizedUntil = activeConv?.summarized_until_rowid || 0;
@@ -1059,7 +1158,7 @@ export default function App() {
     }
     items.push({ label: 'Instructions', tokens: instructionsTokens, color: '#ffb254' });
     return items;
-  }, [activeConv, presets, memories, settings.memory_enabled, contextLimit]);
+  }, [activeConv, memories, settings.memory_enabled, contextLimit]);
 
   const promptBarModels = useMemo<PromptBarModel[]>(() => {
     const saved = parseSavedModels(settings.saved_models);
@@ -1111,8 +1210,6 @@ export default function App() {
     return conversations.filter(c => c.title.toLowerCase().includes(q));
   }, [conversations, searchQuery]);
 
-  const activePreset = presets.find(p => p.id === activeConv?.preset_id) || presets[0];
-
   const hasMessages = Boolean(activeConv && activeConv.messages.length > 0);
   const pendingDocs = useMemo(
     () => (activeConv?.documents || []).filter(d => !d.message_id),
@@ -1155,7 +1252,7 @@ export default function App() {
           <button
             type="button"
             className="new-chat-btn"
-            onClick={() => createNewChat(activePreset?.id || 'cybersec-coder')}
+            onClick={() => createNewChat('general')}
           >
             <HugeiconsIcon icon={PlusSignIcon} size={16} strokeWidth={2.2} />
             <span>New Chat</span>
@@ -1406,7 +1503,9 @@ export default function App() {
                         ) : null}
                         {msg.content ? (
                           <div className="user-bubble">
-                            <MarkdownView content={msg.content} />
+                            <Suspense fallback={<div className="md-body">{msg.content}</div>}>
+                              <MarkdownView content={msg.content} />
+                            </Suspense>
                           </div>
                         ) : null}
                       </div>
@@ -1478,7 +1577,11 @@ export default function App() {
                           ) : null}
 
                           {/* Streamed Markdown Response */}
-                          {msg.content ? <MarkdownView content={msg.content} /> : null}
+                          {msg.content ? (
+                            <Suspense fallback={<div className="md-body">{msg.content}</div>}>
+                              <MarkdownView content={msg.content} />
+                            </Suspense>
+                          ) : null}
 
                           {/* Generated Downloadable Document Cards */}
                           {msg.generated_files && msg.generated_files.length > 0 ? (
@@ -1725,43 +1828,47 @@ export default function App() {
         </footer>
       </main>
 
-      {/* Settings Modal (Connection, Memory, Models Library, Colab Setup & Checklist) */}
-      <SettingsModal
-        open={settingsOpen}
-        initialTab={settingsTab}
-        settings={settings}
-        liveModels={availableModels}
-        connected={connected}
-        activeConversationId={activeConv?.id ?? null}
-        activeSummary={activeConv?.summary || ''}
-        onClose={() => {
-          setSettingsOpen(false);
-          setSettingsTab('connection');
-        }}
-        onSaved={(next, models) => {
-          setSettings(next);
-          setSelectedModel(next.default_model);
-          if (models && models.length) setAvailableModels(models);
-          refreshModels();
-          showToast('Settings saved');
-        }}
-        onClearedAll={() => {
-          setConversations([]);
-          setActiveConv(null);
-          showToast('All chat history cleared');
-        }}
-        onMemoriesChanged={items => setMemories(items)}
-        onConversationCompacted={(summary, untilRowid) => {
-          setActiveConv(prev =>
-            prev ? { ...prev, summary, summarized_until_rowid: untilRowid } : prev
-          );
-        }}
-        onCloudConfigSaved={nextCloud => {
-          retryAttemptsRef.current = 0;
-          openedColabForOutageRef.current = false;
-          setCloudConfig(nextCloud);
-        }}
-      />
+      {/* Lazy-loaded Settings Modal (only fetched when owner opens with Ctrl+Shift+,) */}
+      {settingsOpen ? (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            initialTab={settingsTab}
+            settings={settings}
+            liveModels={availableModels}
+            connected={connected}
+            activeConversationId={activeConv?.id ?? null}
+            activeSummary={activeConv?.summary || ''}
+            onClose={() => {
+              setSettingsOpen(false);
+              setSettingsTab('connection');
+            }}
+            onSaved={(next, models) => {
+              setSettings(next);
+              setSelectedModel(next.default_model);
+              if (models && models.length) setAvailableModels(models);
+              refreshModels();
+              showToast('Settings saved');
+            }}
+            onClearedAll={() => {
+              setConversations([]);
+              setActiveConv(null);
+              showToast('All chat history cleared');
+            }}
+            onMemoriesChanged={items => setMemories(items)}
+            onConversationCompacted={(summary, untilRowid) => {
+              setActiveConv(prev =>
+                prev ? { ...prev, summary, summarized_until_rowid: untilRowid } : prev
+              );
+            }}
+            onCloudConfigSaved={nextCloud => {
+              retryAttemptsRef.current = 0;
+              openedColabForOutageRef.current = false;
+              setCloudConfig(nextCloud);
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       {/* Document Preview Modal */}
       {previewDoc ? (

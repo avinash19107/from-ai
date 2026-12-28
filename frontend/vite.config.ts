@@ -18,5 +18,37 @@ export default defineConfig({
   build: {
     outDir: isVercel ? path.resolve(__dirname, 'dist') : path.resolve(__dirname, '../static'),
     emptyOutDir: true,
+    target: 'es2020',
+    cssCodeSplit: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('react-dom') || id.includes('/react/') || id.includes('scheduler')) {
+            return 'react-vendor';
+          }
+          if (id.includes('motion') || id.includes('framer-motion')) {
+            return 'motion';
+          }
+          if (
+            id.includes('highlight.js') ||
+            id.includes('lowlight') ||
+            id.includes('react-markdown') ||
+            id.includes('rehype') ||
+            id.includes('remark') ||
+            id.includes('micromark') ||
+            id.includes('mdast') ||
+            id.includes('hast') ||
+            id.includes('unist')
+          ) {
+            return 'markdown';
+          }
+          if (id.includes('@hugeicons')) {
+            return 'icons';
+          }
+          return 'vendor';
+        },
+      },
+    },
   },
 });

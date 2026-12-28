@@ -31,7 +31,16 @@ export interface HealthReport {
 }
 
 const STORAGE_KEY = 'from-cloud-sync-config';
+const LAST_ENDPOINT_KEY = 'from-last-api-base';
 let activeApiBase = '';
+
+export function getCachedApiBase(): string {
+  try {
+    return normalizeBaseUrl(localStorage.getItem(LAST_ENDPOINT_KEY) || '');
+  } catch {
+    return '';
+  }
+}
 
 export function isLocalHost(): boolean {
   if (typeof window === 'undefined') return true;
@@ -52,6 +61,13 @@ export function getApiBase(): string {
 
 export function setApiBase(url: string): void {
   activeApiBase = normalizeBaseUrl(url);
+  if (activeApiBase) {
+    try {
+      localStorage.setItem(LAST_ENDPOINT_KEY, activeApiBase);
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 export function resolveApiUrl(path: string): string {
