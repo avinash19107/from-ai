@@ -70,7 +70,7 @@ export function loadCloudSyncConfig(): CloudSyncConfig {
       'https://colab.research.google.com/github/avinash19107/from-ai/blob/main/colab/from_colab_server.ipynb'
     ).trim(),
     manualBackendUrl: normalizeBaseUrl(env.VITE_BACKEND_URL || ''),
-    autoOpenColab: true,
+    autoOpenColab: false,
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);

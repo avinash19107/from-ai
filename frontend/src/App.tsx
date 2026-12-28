@@ -12,7 +12,6 @@ import {
   PlusSignIcon,
   RefreshIcon,
   Search01Icon,
-  Settings02Icon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons';
 
@@ -205,14 +204,26 @@ export default function App() {
 
   const [connected, setConnected] = useState<boolean>(false);
   const [recoveryPhase, setRecoveryPhase] = useState<RecoveryPhase>('checking');
-  const [recoveryNote, setRecoveryNote] = useState<string>('Checking Colab runtime…');
+  const [recoveryNote, setRecoveryNote] = useState<string>('Connecting…');
   const [cloudConfig, setCloudConfig] = useState<CloudSyncConfig>(() => loadCloudSyncConfig());
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
-  const [connectionError, setConnectionError] = useState<string>('');
+  const [, setConnectionError] = useState<string>('');
   const connectedRef = useRef<boolean>(false);
   const bootstrappedRef = useRef<boolean>(false);
   const openedColabForOutageRef = useRef<boolean>(false);
   const retryAttemptsRef = useRef<number>(0);
+
+  // Hidden owner shortcut (Ctrl+Shift+,) to open Settings modal without exposing any UI button
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key === ',') {
+        e.preventDefault();
+        setSettingsOpen(prev => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -320,10 +331,10 @@ export default function App() {
 
       if (isRetry) {
         setRecoveryPhase('reconnecting');
-        setRecoveryNote('Searching for updated Colab URL…');
+        setRecoveryNote('Reconnecting…');
       } else {
         setRecoveryPhase('checking');
-        setRecoveryNote('Checking Colab runtime…');
+        setRecoveryNote('Connecting…');
       }
 
       const candidates: string[] = [];
@@ -341,7 +352,7 @@ export default function App() {
         connectedRef.current = false;
         setConnected(false);
         setRecoveryPhase('offline');
-        setRecoveryNote('Configure GitHub Repo in Settings');
+        setRecoveryNote('Temporarily unavailable');
         return false;
       }
 
@@ -352,7 +363,7 @@ export default function App() {
           connectedRef.current = false;
           setConnected(false);
           setRecoveryPhase('verifying_model');
-          setRecoveryNote(`Waiting for ${report.default_model || 'model'} to load…`);
+          setRecoveryNote('Preparing model…');
           return false;
         }
         if (report.ok) {
@@ -363,7 +374,7 @@ export default function App() {
           setRecoveryPhase('connected');
           setLatencyMs(report.latency_ms ?? null);
           setConnectionError('');
-          setRecoveryNote('Colab Connected');
+          setRecoveryNote('Online');
           if (report.models.length > 0) setAvailableModels(report.models);
           retryAttemptsRef.current = 0;
           openedColabForOutageRef.current = false;
@@ -372,18 +383,18 @@ export default function App() {
             await bootstrapFromBackend();
           }
           if (wasOffline && isRetry) {
-            showToast('Reconnected to Google Colab!');
+            showToast('Reconnected');
           }
           return true;
         }
         if (report.backend === 'ok') {
-          // Local backend reachable even if Colab Ollama is offline -> still load local chats once!
+          // Local backend reachable even if Ollama is offline -> still load local chats once!
           setApiBase(base);
           if (!bootstrappedRef.current) {
             bootstrappedRef.current = true;
             await bootstrapFromBackend();
           }
-          setConnectionError(report.error || 'Ollama not reachable');
+          setConnectionError(report.error || 'Service unavailable');
         }
       }
 
@@ -393,18 +404,18 @@ export default function App() {
       setConnected(false);
       if (retryAttemptsRef.current < 3) {
         setRecoveryPhase('reconnecting');
-        setRecoveryNote(`Reconnecting (attempt ${retryAttemptsRef.current}/3)…`);
+        setRecoveryNote('Reconnecting…');
       } else {
         setRecoveryPhase('offline');
-        setRecoveryNote('Colab offline — start runtime');
+        setRecoveryNote('Temporarily unavailable');
         if (
+          isLocalHost() &&
           cfg.autoOpenColab &&
           cfg.colabNotebookUrl &&
           !openedColabForOutageRef.current &&
           isRetry
         ) {
           openedColabForOutageRef.current = true;
-          showToast('Colab runtime shut down — opening notebook to restart');
           window.open(cfg.colabNotebookUrl, '_blank', 'noopener,noreferrer');
         }
       }
@@ -986,35 +997,6 @@ export default function App() {
     }
   };
 
-  const handleExportMarkdown = () => {
-    if (!activeConv) return;
-    const lines: string[] = [
-      `# ${activeConv.title}`,
-      ``,
-      `- **Model:** \`${activeConv.model}\``,
-      `- **Exported:** ${new Date().toLocaleString()}`,
-      ``,
-      `---`,
-      ``,
-    ];
-    for (const m of activeConv.messages) {
-      lines.push(`### ${m.role === 'user' ? 'User' : 'FROM'}`);
-      if (m.thinking) {
-        lines.push(`<details><summary>Reasoning</summary>\n\n${m.thinking}\n\n</details>\n`);
-      }
-      lines.push(m.content || '_No content_');
-      lines.push('');
-    }
-    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${activeConv.title.replace(/[^a-z0-9-_]+/gi, '_').toLowerCase() || 'from-chat'}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast('Exported Markdown');
-  };
-
   // Compute live SignalOrb phase
   const lastMsg = activeConv?.messages[activeConv.messages.length - 1];
   const orbState: 'idle' | 'listening' | 'thinking' | 'speaking' = isDictating
@@ -1263,12 +1245,7 @@ export default function App() {
           ) : null}
 
           <div className="colab-status-stack">
-            <button
-              type="button"
-              className="colab-status-card"
-              onClick={() => setSettingsOpen(true)}
-              title={connectionError || settings.ollama_url}
-            >
+            <div className="colab-status-card" style={{ cursor: 'default' }}>
               <span
                 className={`status-dot${
                   recoveryPhase === 'connected'
@@ -1281,12 +1258,12 @@ export default function App() {
               <div className="status-meta">
                 <strong>
                   {recoveryPhase === 'connected'
-                    ? 'Colab Connected'
+                    ? 'Online'
                     : recoveryPhase === 'verifying_model'
-                      ? 'Loading Model…'
+                      ? 'Warming up…'
                       : recoveryPhase === 'reconnecting' || recoveryPhase === 'checking'
-                        ? 'Syncing Colab…'
-                        : 'Colab Offline'}
+                        ? 'Connecting…'
+                        : 'Offline'}
                 </strong>
                 <span>
                   {recoveryPhase === 'connected'
@@ -1294,18 +1271,7 @@ export default function App() {
                     : recoveryNote}
                 </span>
               </div>
-              <HugeiconsIcon icon={Settings02Icon} size={16} strokeWidth={1.9} />
-            </button>
-            {recoveryPhase === 'offline' && cloudConfig.colabNotebookUrl ? (
-              <a
-                href={cloudConfig.colabNotebookUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="open-colab-btn"
-              >
-                Open Colab Notebook to Restart
-              </a>
-            ) : null}
+            </div>
           </div>
         </div>
       </aside>
@@ -1366,33 +1332,11 @@ export default function App() {
           </div>
 
           <div className="topbar-right">
-            {activeConv && activeConv.messages.length > 0 ? (
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={handleExportMarkdown}
-                title="Export chat as Markdown"
-                aria-label="Export Markdown"
-              >
-                <HugeiconsIcon icon={Download01Icon} size={17} strokeWidth={1.9} />
-              </button>
-            ) : null}
-
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setSettingsOpen(true)}
-              title="Settings, Models & Colab Setup"
-              aria-label="Settings"
-            >
-              <HugeiconsIcon icon={Settings02Icon} size={17} strokeWidth={1.9} />
-            </button>
-
             {/* Floating ContextMeter in top-right */}
             <div className="context-meter-anchor">
               <div className="context-meter-float">
                 <ContextMeter
-                  title="T4 Context Window"
+                  title="Context Window"
                   limit={contextLimit}
                   segments={48}
                   defaultOpen={false}
@@ -1572,13 +1516,18 @@ export default function App() {
                                 cellSize={5}
                                 showTimer={false}
                               />
-                              <p>{msg.error}</p>
+                              <p>
+                                {/colab|cloudflare|tunnel|127\.0\.0\.1|ollama|http/i.test(msg.error)
+                                  ? 'Unable to reach FROM right now. Please try again in a moment.'
+                                  : msg.error}
+                              </p>
                               <button
                                 type="button"
                                 className="btn-secondary"
-                                onClick={() => setSettingsOpen(true)}
+                                disabled={busy}
+                                onClick={() => runStream({ rawText: '', regenerate: true })}
                               >
-                                Check Colab Settings
+                                Try again
                               </button>
                             </div>
                           ) : null}
@@ -1749,7 +1698,7 @@ export default function App() {
             ) : null}
 
             <PromptBar
-              placeholder="Ask FROM — type / for security commands or @ for sources…"
+              placeholder="Message FROM…"
               sources={promptBarSources}
               commands={PROMPT_COMMANDS}
               models={promptBarModels}
