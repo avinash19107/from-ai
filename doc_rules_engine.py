@@ -99,12 +99,12 @@ _FORMAT_DETECTION_PATTERNS: List[Tuple[str, re.Pattern]] = [
 ]
 
 _REVERSE_FORMAT_PATTERN = re.compile(
-    r"\b(pptx|powerpoint|docx|word\s*doc(?:ument)?|xlsx|excel|spreadsheet|pdf|csv|html|json)\b[^.!?\n]{0,25}\b(file|report|deck|slides|sheet|document|download|output|format|version)\b",
+    r"\b(pptx|powerpoint|docx|word\s*doc(?:ument)?|xlsx|excel|spreadsheet|pdf|csv|html|json)\b[^.!?\n]{0,30}\b(should|must|with|containing|file|report|deck|slides|sheet|document|download|output|format|version)\b",
     re.I,
 )
 
 _ACTION_PATTERN = re.compile(
-    r"\b(create|generate|make|build|export|convert|save|produce|give|prepare|draft|write|output|download|update|change|revise|modify|edit|turn\s+(?:this|it)\s+into|in\s+(?:a\s+)?(?:pdf|docx|pptx|xlsx|csv|html|json|word|excel|powerpoint))\b",
+    r"\b(create|generate|make|build|export|convert|save|produce|give|prepare|draft|write|output|download|update|change|revise|modify|edit|should\s+(?:have|contain|include)|turn\s+(?:this|it)\s+into|in\s+(?:a\s+)?(?:pdf|docx|pptx|xlsx|csv|html|json|word|excel|powerpoint))\b",
     re.I,
 )
 

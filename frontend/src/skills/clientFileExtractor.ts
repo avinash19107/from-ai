@@ -10,6 +10,11 @@ import type { UploadedDocument } from '../types';
 
 const FULL_TEXT_MEM_CACHE = new Map<string, string>();
 
+export function cacheLocalDocText(docId: string, text: string): void {
+  if (!docId || !text) return;
+  FULL_TEXT_MEM_CACHE.set(docId, text);
+}
+
 export function getCachedLocalDocText(docId: string): string {
   return FULL_TEXT_MEM_CACHE.get(docId) || '';
 }
@@ -173,7 +178,7 @@ export async function extractFilesLocallyInBrowser(
         file_kind: kind,
         summary_label: summaryLabel,
         metadata: { local_browser_extraction: true },
-        preview_text: text.slice(0, 6000),
+        preview_text: text.slice(0, 24000),
         ocr_used: false,
         warnings,
         total_tokens: Math.max(1, Math.ceil(text.length / 3.8)),

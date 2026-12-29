@@ -1572,7 +1572,7 @@ async def upload_conversation_files(
             total_tokens = sum(c["tokens"] for c in chunks)
             doc_id = str(uuid.uuid4())
             now = utc_now()
-            preview = processed.full_text[:1800]
+            preview = processed.full_text[:24000]
             # Persist original uploaded bytes securely under UUID name for high-fidelity previewing
             stored_rel = f"{doc_id}{processed.extension}"
             try:
@@ -1637,7 +1637,9 @@ async def upload_conversation_files(
                     )
                 conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conv_id))
                 row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
-            uploaded.append(serialize_doc_row(row))
+            doc_payload = serialize_doc_row(row)
+            doc_payload["full_text"] = processed.full_text[:40000]
+            uploaded.append(doc_payload)
         except Exception as exc:
             errors.append({"filename": raw_name, "error": str(exc)})
         finally:

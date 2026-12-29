@@ -37,7 +37,7 @@ import {
 } from './skills/artifactGenerator';
 import { extractRuleProfile, type ArtifactFormat } from './skills/documentRules';
 import { fetchArtifactBytes, saveArtifactBlob, triggerAuthenticatedDownload } from './skills/artifactStore';
-import { extractFilesLocallyInBrowser, getCachedLocalDocText } from './skills/clientFileExtractor';
+import { cacheLocalDocText, extractFilesLocallyInBrowser, getCachedLocalDocText } from './skills/clientFileExtractor';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   createUserConversation,
@@ -908,10 +908,12 @@ export default function App() {
               res = await api.uploadFiles(conv.id, files, pct => {
                 setUploadingState(prev => (prev ? { ...prev, progress: pct } : prev));
               });
-              // Cache original File blobs locally in IndexedDB so visual preview opens in <5ms
+              // Cache original File blobs & full extracted text locally so visual preview & all models see 100% of tables/questions
               res.documents.forEach((doc, idx) => {
                 const origFile = files[idx];
                 if (origFile) saveArtifactBlob(doc.id, origFile).catch(() => {});
+                const fullTxt = doc.full_text || doc.preview_text || '';
+                if (fullTxt) cacheLocalDocText(doc.id, fullTxt);
               });
             } catch {
               res = null;
@@ -1565,12 +1567,27 @@ export default function App() {
           .filter(m => !m.streaming && m.content)
           .slice(0, regenerate && conv.messages.at(-1)?.role === 'assistant' ? -1 : undefined)
           .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }));
-        const docContextParts = (conv.documents || [])
-          .map(d => {
-            const body = getCachedLocalDocText(d.id) || d.preview_text || '';
-            return body ? `[Attached file: ${d.filename} (${d.summary_label})]\n${body.slice(0, 12000)}` : '';
-          })
-          .filter(Boolean);
+        const docContextParts = (
+          await Promise.all(
+            (conv.documents || []).map(async d => {
+              let body = getCachedLocalDocText(d.id) || d.full_text || d.preview_text || '';
+              // If an older uploaded doc was truncated in storage, hydrate full chunks from backend automatically
+              if (body.length <= 1850 && connected && colabUnlocked && !d.raw_url?.startsWith('local://')) {
+                try {
+                  const fullRes = await api.getFilePreview(d.id);
+                  const chunks = fullRes.document.chunks || [];
+                  if (chunks.length > 0) {
+                    body = chunks.map(c => `[${c.location}]\n${c.content}`).join('\n\n');
+                    cacheLocalDocText(d.id, body);
+                  }
+                } catch {
+                  /* keep existing body */
+                }
+              }
+              return body ? `[Attached file: ${d.filename} (${d.summary_label})]\n${body.slice(0, 24000)}` : '';
+            })
+          )
+        ).filter(Boolean);
         const edgeUserContent =
           docContextParts.length > 0
             ? `${docContextParts.join('\n\n')}\n\n---\nUser request:\n${displayUserContent}`

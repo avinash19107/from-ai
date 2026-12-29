@@ -88,6 +88,7 @@ export interface UploadedDocument {
   summary_label: string;
   metadata: Record<string, unknown>;
   preview_text: string;
+  full_text?: string;
   ocr_used: boolean;
   warnings: string[];
   total_tokens: number;

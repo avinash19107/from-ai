@@ -94,7 +94,7 @@ export const STRICT_UNIVERSAL_INTEGRITY_RULES = [
 ].join('\n');
 
 const ACTION_RE =
-  /\b(create|generate|make|build|export|convert|save|produce|give|prepare|draft|write|output|download|update|change|revise|modify|edit|turn\s+(?:this|it)\s+into|in\s+(?:a\s+)?(?:pdf|docx|pptx|xlsx|csv|html|json|word|excel|powerpoint))\b/i;
+  /\b(create|generate|make|build|export|convert|save|produce|give|prepare|draft|write|output|download|update|change|revise|modify|edit|should\s+(?:have|contain|include)|turn\s+(?:this|it)\s+into|in\s+(?:a\s+)?(?:pdf|docx|pptx|xlsx|csv|html|json|word|excel|powerpoint))\b/i;
 
 const FORMAT_PATTERNS: Array<[ArtifactFormat, RegExp]> = [
   ['pptx', /(?:create|generate|make|build|export|convert|produce|prepare|draft|give|output|update|change|revise|edit|modify|as|into|in)\b[^.!?\n]{0,45}(?:\.pptx\b|\bpptx\b|\bpowerpoint\b|\bpower\s*point\b|\bpresentation\b|\bslide\s*deck\b|\bslides\b)/i],
@@ -120,7 +120,7 @@ export function detectRequestedFormats(userText: string): ArtifactFormat[] {
   }
   if (!found.length) {
     const rev = text.match(
-      /\b(pptx|powerpoint|docx|word\s*doc(?:ument)?|xlsx|excel|spreadsheet|pdf|csv|html|json)\b[^.!?\n]{0,25}\b(file|report|deck|slides|sheet|document|download|output|format|version)\b/i
+      /\b(pptx|powerpoint|docx|word\s*doc(?:ument)?|xlsx|excel|spreadsheet|pdf|csv|html|json)\b[^.!?\n]{0,30}\b(should|must|with|containing|file|report|deck|slides|sheet|document|download|output|format|version)\b/i
     );
     if (rev) {
       const tok = rev[1].toLowerCase();
