@@ -125,20 +125,15 @@ async function verifyFirebaseIdToken(authHeader: string | null): Promise<boolean
   }
 }
 
-const DEFAULT_ALLOWED_MODELS = new Set([
-  'gemini-2.5-pro',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-2.0-flash',
-]);
-
 function isAllowedGeminiModel(rawModel: string): boolean {
   const configured = (process.env.GEMINI_MODELS || '')
     .split(',')
     .map(s => s.trim())
     .filter(Boolean);
   if (configured.length > 0) return configured.includes(rawModel);
-  return DEFAULT_ALLOWED_MODELS.has(rawModel);
+  if (!/^gemini-[a-z0-9.-]{2,48}$/i.test(rawModel)) return false;
+  if (/(embedding|embed|aqa|tts|imagen|veo)/i.test(rawModel)) return false;
+  return true;
 }
 
 function parseDataUrl(dataUrl: string): { mimeType: string; data: string } | null {
@@ -182,7 +177,7 @@ export default async function handler(req: Request): Promise<Response> {
     });
   }
 
-  const rawModel = String(body.model || 'gemini-2.5-flash').replace(/^gm:/i, '').trim() || 'gemini-2.5-flash';
+  const rawModel = String(body.model || 'gemini-3.5-flash').replace(/^gm:/i, '').trim() || 'gemini-3.5-flash';
   if (!isAllowedGeminiModel(rawModel)) {
     return new Response(JSON.stringify({ error: 'Requested Gemini model is not enabled on this server.' }), {
       status: 403,
@@ -331,10 +326,10 @@ export default async function handler(req: Request): Promise<Response> {
           const genConfig: Record<string, unknown> = {
             temperature: clampedTemp,
           };
-          if (targetModel.startsWith('gemini-2.5')) {
+          if (/^gemini-(2\.5|3)/i.test(targetModel)) {
             genConfig.thinkingConfig = {
               includeThoughts: thinkingBudget > 0,
-              ...(targetModel === 'gemini-2.5-pro' && thinkingBudget === 0
+              ...(targetModel.includes('-pro') && thinkingBudget === 0
                 ? {}
                 : { thinkingBudget }),
             };
@@ -413,13 +408,15 @@ export default async function handler(req: Request): Promise<Response> {
           return { ok: true, emittedAny, evalCount };
         };
 
-        // Graceful fallback chain if Gemini 2.5 Pro hits free-tier rate limit before emitting tokens
-        const candidates =
-          rawModel === 'gemini-2.5-pro'
-            ? ['gemini-2.5-pro', 'gemini-2.5-flash']
-            : rawModel === 'gemini-2.5-flash'
-              ? ['gemini-2.5-flash', 'gemini-2.5-flash-lite']
-              : [rawModel];
+        // Graceful fallback chain across latest Gemini 3.5 / 2.5 models if a tier hits quota or deprecation
+        const candidates = Array.from(
+          new Set([
+            rawModel,
+            'gemini-3.5-flash',
+            'gemini-3.5-flash-lite',
+            'gemini-2.5-flash',
+          ])
+        );
 
         let result: { ok: boolean; emittedAny: boolean; error?: string; evalCount: number } = {
           ok: false,

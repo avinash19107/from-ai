@@ -231,6 +231,9 @@ function formatShortModelName(raw: string, openRouterList?: OpenRouterModelOptio
   const slug = cleanRaw.includes('/') ? cleanRaw.split('/').pop() || cleanRaw : cleanRaw;
   const base = slug.split(':')[0].trim();
   const known: Record<string, string> = {
+    'gemini-3.5-pro': 'Gemini 3.5 Pro',
+    'gemini-3.5-flash': 'Gemini 3.5 Flash',
+    'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
     'gemini-2.5-pro': 'Gemini 2.5 Pro',
     'gemini-2.5-flash': 'Gemini 2.5 Flash',
     'gemini-2.5-flash-lite': 'Gemini 2.5 Flash Lite',
