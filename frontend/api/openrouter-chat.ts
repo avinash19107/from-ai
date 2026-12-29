@@ -80,17 +80,22 @@ export default async function handler(req: Request): Promise<Response> {
       });
 
       try {
-        const callUpstream = async (targetModel: string, withFallbackList: boolean) => {
-          const reqPayload: Record<string, unknown> = {
-            model: targetModel,
-            messages,
-            stream: true,
-            temperature: typeof body.temperature === 'number' ? body.temperature : 0.6,
-          };
-          if (withFallbackList && targetModel !== 'openrouter/free' && targetModel.endsWith(':free')) {
-            reqPayload.models = [targetModel, 'openrouter/free'];
+        const extractError = (rawText: string, status: number): string => {
+          try {
+            const parsed = JSON.parse(rawText) as {
+              error?: { message?: string; metadata?: { raw?: string; provider_name?: string } };
+            };
+            const msg = parsed.error?.message || `HTTP ${status}`;
+            const detail = parsed.error?.metadata?.raw;
+            if (detail && detail !== msg) return `${msg}: ${detail.slice(0, 180)}`;
+            return msg;
+          } catch {
+            return rawText ? rawText.slice(0, 220) : `Model returned HTTP ${status}`;
           }
-          return fetch('https://openrouter.ai/api/v1/chat/completions', {
+        };
+
+        const callUpstream = async (targetModel: string) =>
+          fetch('https://openrouter.ai/api/v1/chat/completions', {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${apiKey}`,
@@ -98,26 +103,22 @@ export default async function handler(req: Request): Promise<Response> {
               'HTTP-Referer': req.headers.get('origin') || 'https://from-ai.vercel.app',
               'X-Title': 'FROM',
             },
-            body: JSON.stringify(reqPayload),
+            body: JSON.stringify({
+              model: targetModel,
+              messages,
+              stream: true,
+              temperature: typeof body.temperature === 'number' ? body.temperature : 0.6,
+            }),
             signal: req.signal,
           });
-        };
 
         const runStreamPass = async (
-          targetModel: string,
-          withFallbackList: boolean
+          targetModel: string
         ): Promise<{ ok: boolean; emittedAny: boolean; error?: string; evalCount: number }> => {
-          const upstream = await callUpstream(targetModel, withFallbackList);
+          const upstream = await callUpstream(targetModel);
           if (!upstream.ok || !upstream.body) {
             const errText = await upstream.text().catch(() => `HTTP ${upstream.status}`);
-            let friendly = `Model returned HTTP ${upstream.status}`;
-            try {
-              const parsed = JSON.parse(errText) as { error?: { message?: string } };
-              if (parsed.error?.message) friendly = parsed.error.message;
-            } catch {
-              if (errText) friendly = errText.slice(0, 220);
-            }
-            return { ok: false, emittedAny: false, error: friendly, evalCount: 0 };
+            return { ok: false, emittedAny: false, error: extractError(errText, upstream.status), evalCount: 0 };
           }
 
           const reader = upstream.body.getReader();
@@ -180,7 +181,7 @@ export default async function handler(req: Request): Promise<Response> {
                     delta?: { content?: string; reasoning?: string; reasoning_content?: string };
                   }>;
                   usage?: { completion_tokens?: number; prompt_tokens?: number };
-                  error?: { message?: string };
+                  error?: { message?: string; metadata?: { raw?: string } };
                 };
                 if (chunk.error?.message) {
                   try {
@@ -188,7 +189,12 @@ export default async function handler(req: Request): Promise<Response> {
                   } catch {
                     /* ignore */
                   }
-                  return { ok: false, emittedAny, error: chunk.error.message, evalCount };
+                  const detail = chunk.error.metadata?.raw;
+                  const errMsg =
+                    detail && detail !== chunk.error.message
+                      ? `${chunk.error.message}: ${detail.slice(0, 180)}`
+                      : chunk.error.message;
+                  return { ok: false, emittedAny, error: errMsg, evalCount };
                 }
                 const delta = chunk.choices?.[0]?.delta;
                 const reasoning = delta?.reasoning || delta?.reasoning_content || '';
@@ -208,9 +214,29 @@ export default async function handler(req: Request): Promise<Response> {
           return { ok: true, emittedAny, evalCount };
         };
 
-        let result = await runStreamPass(rawModel, true);
-        if (!result.ok && !result.emittedAny && rawModel !== 'openrouter/free' && rawModel.endsWith(':free')) {
-          result = await runStreamPass('openrouter/free', false);
+        // Build retry cascade for free models so congested upstream providers never break chat
+        const isFreeTier = rawModel === 'openrouter/free' || rawModel.endsWith(':free');
+        const fallbackChain = isFreeTier
+          ? Array.from(
+              new Set([
+                rawModel,
+                'openrouter/free',
+                'nvidia/nemotron-3.5-lightning:free',
+                'google/gemma-4-26b-a4b-it:free',
+                'liquid/lfm-3-1.7b:free',
+              ])
+            )
+          : [rawModel];
+
+        let result: { ok: boolean; emittedAny: boolean; error?: string; evalCount: number } = {
+          ok: false,
+          emittedAny: false,
+          error: 'Provider returned error',
+          evalCount: 0,
+        };
+        for (const candidate of fallbackChain) {
+          result = await runStreamPass(candidate);
+          if (result.ok || result.emittedAny) break;
         }
 
         if (!result.ok) {
