@@ -36,7 +36,8 @@ import {
   type ArtifactSpec,
 } from './skills/artifactGenerator';
 import { extractRuleProfile, type ArtifactFormat } from './skills/documentRules';
-import { fetchArtifactBytes, triggerAuthenticatedDownload } from './skills/artifactStore';
+import { fetchArtifactBytes, saveArtifactBlob, triggerAuthenticatedDownload } from './skills/artifactStore';
+import { extractFilesLocallyInBrowser, getCachedLocalDocText } from './skills/clientFileExtractor';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   createUserConversation,
@@ -888,14 +889,6 @@ export default function App() {
   const uploadFilesToConversation = useCallback(
     async (files: File[]) => {
       if (!files.length) return;
-      if (!colabUnlocked) {
-        setPendingLockedModel(selectedModel);
-        setUnlockInput('');
-        setUnlockError('');
-        setUnlockModalOpen(true);
-        showToast('Unlock private models to upload files');
-        return;
-      }
       let conv = activeConv;
       if (!conv) {
         conv = await createNewChat('general');
@@ -903,31 +896,59 @@ export default function App() {
       }
       setUploadingState({ count: files.length, progress: 8, names: files.map(f => f.name) });
       try {
-        const res = await api.uploadFiles(conv.id, files, pct => {
-          setUploadingState(prev => (prev ? { ...prev, progress: pct } : prev));
-        });
+        let res: { documents: UploadedDocument[]; errors: Array<{ filename: string; error: string }> } | null = null;
+
+        // If private GPU models are unlocked, try syncing the live endpoint first so uploads never hit Vercel 404
+        if (colabUnlocked) {
+          if (!isLocalHost() && !getApiBase()) {
+            await verifyAndSyncEndpoint(cloudConfig, false).catch(() => false);
+          }
+          if (isLocalHost() || getApiBase()) {
+            try {
+              res = await api.uploadFiles(conv.id, files, pct => {
+                setUploadingState(prev => (prev ? { ...prev, progress: pct } : prev));
+              });
+              // Cache original File blobs locally in IndexedDB so visual preview opens in <5ms
+              res.documents.forEach((doc, idx) => {
+                const origFile = files[idx];
+                if (origFile) saveArtifactBlob(doc.id, origFile).catch(() => {});
+              });
+            } catch {
+              res = null;
+            }
+          }
+        }
+
+        // Seamless 24/7 browser-side extraction (works with OpenRouter models AND when Colab is reconnecting!)
+        if (!res) {
+          res = await extractFilesLocallyInBrowser(conv.id, files, pct => {
+            setUploadingState(prev => (prev ? { ...prev, progress: pct } : prev));
+          });
+        }
+
         if (res.documents.length > 0) {
           setActiveConv(prev =>
             prev
-              ? { ...prev, documents: [...(prev.documents || []), ...res.documents] }
+              ? { ...prev, documents: [...(prev.documents || []), ...res!.documents] }
               : prev
           );
           const warnCount = res.documents.reduce((sum, d) => sum + (d.warnings?.length || 0), 0);
           showToast(
             `Uploaded ${res.documents.length} file${res.documents.length === 1 ? '' : 's'}` +
-              (warnCount ? ' (check preview for notes)' : '')
+              (warnCount ? ' (click chip to preview)' : '')
           );
         }
         if (res.errors?.length) {
           showToast(`Upload error: ${res.errors[0].filename} — ${res.errors[0].error}`);
         }
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'File upload failed');
+        const msg = err instanceof Error ? err.message : 'File upload failed';
+        showToast(/NOT_FOUND|bom1::|404/i.test(msg) ? 'File server reconnecting — please try again in a moment' : msg);
       } finally {
         setUploadingState(null);
       }
     },
-    [activeConv, colabUnlocked, selectedModel, showToast]
+    [activeConv, cloudConfig, colabUnlocked, showToast, verifyAndSyncEndpoint]
   );
 
   const handleAttachFiles = () => {
@@ -1544,9 +1565,19 @@ export default function App() {
           .filter(m => !m.streaming && m.content)
           .slice(0, regenerate && conv.messages.at(-1)?.role === 'assistant' ? -1 : undefined)
           .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+        const docContextParts = (conv.documents || [])
+          .map(d => {
+            const body = getCachedLocalDocText(d.id) || d.preview_text || '';
+            return body ? `[Attached file: ${d.filename} (${d.summary_label})]\n${body.slice(0, 12000)}` : '';
+          })
+          .filter(Boolean);
+        const edgeUserContent =
+          docContextParts.length > 0
+            ? `${docContextParts.join('\n\n')}\n\n---\nUser request:\n${displayUserContent}`
+            : displayUserContent;
         const edgeMessages = regenerate
           ? priorMsgs
-          : [...priorMsgs, { role: 'user' as const, content: displayUserContent }];
+          : [...priorMsgs, { role: 'user' as const, content: edgeUserContent }];
         const edgeTitle =
           conv.title === 'New Chat' && displayUserContent
             ? displayUserContent.trim().replace(/\s+/g, ' ').slice(0, 48)
@@ -1582,6 +1613,16 @@ export default function App() {
           .slice(0, regenerate && conv.messages.at(-1)?.role === 'assistant' ? -1 : undefined)
           .slice(-20)
           .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+        const localStagedAttachments = stagedDocs
+          .filter(d => d.raw_url?.startsWith('local://'))
+          .map(d => ({
+            name: d.filename,
+            content: (getCachedLocalDocText(d.id) || d.preview_text || '').slice(0, 24000),
+          }))
+          .filter(a => a.content.length > 0);
+        const serverStagedDocIds = stagedDocs
+          .filter(d => !d.raw_url?.startsWith('local://'))
+          .map(d => d.id);
         await streamChat(
           {
             conversation_id: conv.id,
@@ -1589,8 +1630,8 @@ export default function App() {
             model: activeModel,
             effort: activeEffort,
             context_ids: [],
-            document_ids: stagedDocIds,
-            attachments: [],
+            document_ids: serverStagedDocIds,
+            attachments: localStagedAttachments,
             history: priorForColab,
             regenerate,
           },

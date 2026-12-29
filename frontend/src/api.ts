@@ -1,4 +1,4 @@
-import { resolveApiUrl } from './colabMonitor';
+import { getApiBase, isLocalHost, resolveApiUrl } from './colabMonitor';
 import { auth } from './firebase';
 import type {
   AppSettings,
@@ -204,6 +204,10 @@ export const api = {
         }
       })
     );
+
+    if (!isLocalHost() && !getApiBase()) {
+      throw new Error('Backend reconnecting — switching to local file processor');
+    }
 
     return new Promise((resolve, reject) => {
       const form = new FormData();
