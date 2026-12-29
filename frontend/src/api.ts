@@ -1,4 +1,5 @@
 import { resolveApiUrl } from './colabMonitor';
+import { auth } from './firebase';
 import type {
   AppSettings,
   ConnectionTestResult,
@@ -27,14 +28,41 @@ export interface OpenRouterModelsResponse {
   models: OpenRouterModelOption[];
 }
 
+const COLAB_KEY_STORAGE = 'from-colab-access-key';
+
+function getStoredColabKey(): string {
+  try {
+    return sessionStorage.getItem(COLAB_KEY_STORAGE) || '';
+  } catch {
+    return '';
+  }
+}
+
+function extractErrorMessage(raw: string, fallback: string): string {
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as { detail?: unknown; error?: unknown };
+    if (typeof parsed.detail === 'string' && parsed.detail) return parsed.detail;
+    if (typeof parsed.error === 'string' && parsed.error) return parsed.error;
+  } catch {
+    /* plain text */
+  }
+  return raw;
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const colabKey = getStoredColabKey();
   const res = await fetch(resolveApiUrl(url), {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(colabKey ? { 'X-Colab-Key': colabKey } : {}),
+      ...(init?.headers || {}),
+    },
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || `Request failed (${res.status})`);
+    throw new Error(extractErrorMessage(text, `Request failed (${res.status})`));
   }
   return res.json() as Promise<T>;
 }
@@ -182,6 +210,10 @@ export const api = {
       for (const f of preparedFiles) form.append('files', f);
       const xhr = new XMLHttpRequest();
       xhr.open('POST', resolveApiUrl(`/api/conversations/${convId}/files`));
+      const colabKey = getStoredColabKey();
+      if (colabKey) {
+        xhr.setRequestHeader('X-Colab-Key', colabKey);
+      }
       xhr.upload.onprogress = ev => {
         if (ev.lengthComputable && onProgress) {
           onProgress(Math.min(95, Math.round((ev.loaded / ev.total) * 100)));
@@ -239,9 +271,13 @@ export const api = {
     name: string,
     onProgress: (info: { status: string; completed: number; total: number }) => void
   ): Promise<void> => {
+    const colabKey = getStoredColabKey();
     const res = await fetch(resolveApiUrl('/api/models/pull'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(colabKey ? { 'X-Colab-Key': colabKey } : {}),
+      },
       body: JSON.stringify({ name }),
     });
     if (!res.ok || !res.body) {
@@ -311,7 +347,7 @@ export interface StreamHandlers {
 async function consumeFromSse(response: Response, handlers: StreamHandlers): Promise<void> {
   if (!response.ok || !response.body) {
     const errText = await response.text().catch(() => `HTTP ${response.status}`);
-    handlers.onError?.(errText || `HTTP ${response.status}`);
+    handlers.onError?.(extractErrorMessage(errText, `HTTP ${response.status}`));
     return;
   }
 
@@ -378,7 +414,8 @@ export async function streamChat(
   colabKey?: string
 ): Promise<void> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (colabKey) headers['X-Colab-Key'] = colabKey;
+  const effectiveKey = colabKey || getStoredColabKey();
+  if (effectiveKey) headers['X-Colab-Key'] = effectiveKey;
   const response = await fetch(resolveApiUrl('/api/chat/stream'), {
     method: 'POST',
     headers,
@@ -402,9 +439,13 @@ export async function streamOpenRouterEdge(
   handlers: StreamHandlers,
   signal: AbortSignal
 ): Promise<void> {
+  const idToken = await auth.currentUser?.getIdToken().catch(() => '');
   const response = await fetch('/api/openrouter-chat', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+    },
     body: JSON.stringify(body),
     signal,
   });

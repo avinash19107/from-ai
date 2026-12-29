@@ -1,6 +1,7 @@
 import asyncio
 import atexit
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -9,13 +10,15 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -281,9 +284,96 @@ def utc_now() -> str:
 
 def normalize_ollama_url(url: str) -> str:
     cleaned = (url or "").strip().rstrip("/")
-    if cleaned and not cleaned.startswith(("http://", "https://")):
+    if not cleaned:
+        return ""
+    if "://" in cleaned:
+        if not cleaned.lower().startswith(("http://", "https://")):
+            return cleaned
+    elif re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d+(?:/|$))", cleaned):
+        return cleaned
+    else:
         cleaned = "https://" + cleaned
     return cleaned
+
+
+def validate_safe_ollama_url(url: str) -> str:
+    """Blocks SSRF against cloud metadata services (169.254.169.254), internal hosts, and non-HTTP schemes."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw and not raw.lower().startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Invalid Ollama URL scheme; only http:// and https:// are allowed.")
+    if not raw.lower().startswith(("http://", "https://")) and re.match(
+        r"^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d+(?:/|$))", raw
+    ):
+        raise HTTPException(status_code=400, detail="Invalid Ollama URL scheme.")
+    norm = normalize_ollama_url(raw)
+    parsed = urlparse(norm)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Invalid Ollama URL scheme or hostname.")
+    if parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="Credentials are not permitted in Ollama URL.")
+    host = parsed.hostname.lower()
+    if host in ("metadata.google.internal", "metadata", "169.254.169.254", "0.0.0.0"):
+        raise HTTPException(status_code=400, detail="Disallowed target host.")
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        try:
+            ip = ipaddress.ip_address(host)
+            if (
+                ip.is_link_local
+                or ip.is_private
+                or ip.is_loopback
+                or ip.is_reserved
+                or ip.is_multicast
+                or ip.is_unspecified
+            ):
+                raise HTTPException(status_code=400, detail="Private/internal IP addresses are not permitted.")
+        except ValueError:
+            # Domain hostname: require public FQDN with a dot (blocks single-label internal service names)
+            if "." not in host or host.endswith((".internal", ".local", ".localhost", ".lan", ".corp")):
+                raise HTTPException(status_code=400, detail="Internal hostnames are not permitted.")
+    return norm
+
+
+# Sliding-window brute-force limiter for Colab access key (max 5 failed attempts per 60s per client IP)
+_AUTH_FAILURES: Dict[str, deque] = defaultdict(deque)
+_AUTH_LOCK = threading.Lock()
+_MAX_AUTH_FAILURES_PER_MIN = 5
+
+
+def _client_ip(request: Request) -> str:
+    fwd = (request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if fwd:
+        return fwd
+    return (request.client.host if request.client else "unknown") or "unknown"
+
+
+def verify_colab_access_key(provided: str, client_ip: str) -> None:
+    if not COLAB_LOCK_KEY:
+        return
+    now = time.monotonic()
+    with _AUTH_LOCK:
+        bucket = _AUTH_FAILURES[client_ip]
+        while bucket and now - bucket[0] > 60.0:
+            bucket.popleft()
+        if len(bucket) >= _MAX_AUTH_FAILURES_PER_MIN:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed unlock attempts. Please wait 60 seconds and try again.",
+            )
+
+    if not hmac.compare_digest((provided or "").strip(), COLAB_LOCK_KEY):
+        with _AUTH_LOCK:
+            _AUTH_FAILURES[client_ip].append(now)
+        raise HTTPException(
+            status_code=403,
+            detail="This model is locked. Enter the access key to unlock.",
+        )
+
+
+def require_colab_key(request: Request) -> None:
+    provided = request.headers.get("x-colab-key") or ""
+    verify_colab_access_key(provided, _client_ip(request))
 
 
 def estimate_tokens(text: str) -> int:
@@ -301,6 +391,9 @@ def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA cache_size = -16000;")
     before_changes = conn.total_changes
     try:
         yield conn
@@ -484,7 +577,7 @@ def set_settings(updates: Dict[str, Any]) -> Dict[str, str]:
             if k not in DEFAULT_SETTINGS or v is None:
                 continue
             if k == "ollama_url":
-                val = normalize_ollama_url(str(v))
+                val = validate_safe_ollama_url(str(v))
             elif k == "saved_models" and not isinstance(v, str):
                 val = json.dumps(v, ensure_ascii=False)
             elif isinstance(v, bool):
@@ -988,6 +1081,15 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return resp
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
@@ -1010,9 +1112,11 @@ def api_get_settings() -> Dict[str, Any]:
     return {"settings": get_all_settings()}
 
 
-@app.put("/api/settings")
+@app.put("/api/settings", dependencies=[Depends(require_colab_key)])
 def api_update_settings(payload: SettingsUpdate) -> Dict[str, Any]:
     data = payload.model_dump(exclude_none=True)
+    if "ollama_url" in data and data["ollama_url"]:
+        data["ollama_url"] = validate_safe_ollama_url(data["ollama_url"])
     if "think_mode" in data and data["think_mode"] not in ("auto", "on", "off"):
         raise HTTPException(status_code=400, detail="think_mode must be 'auto', 'on', or 'off'")
     updated = set_settings(data)
@@ -1021,7 +1125,7 @@ def api_update_settings(payload: SettingsUpdate) -> Dict[str, Any]:
 
 # --- Memories CRUD ---
 
-@app.get("/api/memories")
+@app.get("/api/memories", dependencies=[Depends(require_colab_key)])
 def list_memories() -> Dict[str, Any]:
     with get_db() as conn:
         rows = conn.execute(
@@ -1030,7 +1134,7 @@ def list_memories() -> Dict[str, Any]:
     return {"memories": [dict(r) for r in rows]}
 
 
-@app.post("/api/memories")
+@app.post("/api/memories", dependencies=[Depends(require_colab_key)])
 def create_memory(payload: MemoryCreate) -> Dict[str, Any]:
     created = save_memory_item(
         content=payload.content,
@@ -1042,7 +1146,7 @@ def create_memory(payload: MemoryCreate) -> Dict[str, Any]:
     return {"memory": created}
 
 
-@app.patch("/api/memories/{memory_id}")
+@app.patch("/api/memories/{memory_id}", dependencies=[Depends(require_colab_key)])
 def update_memory(memory_id: str, payload: MemoryUpdate) -> Dict[str, Any]:
     updates = payload.model_dump(exclude_none=True)
     if not updates:
@@ -1065,7 +1169,7 @@ def update_memory(memory_id: str, payload: MemoryUpdate) -> Dict[str, Any]:
     return {"memory": dict(row)}
 
 
-@app.delete("/api/memories/{memory_id}")
+@app.delete("/api/memories/{memory_id}", dependencies=[Depends(require_colab_key)])
 def delete_memory(memory_id: str) -> Dict[str, Any]:
     with get_db() as conn:
         cur = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
@@ -1074,7 +1178,7 @@ def delete_memory(memory_id: str) -> Dict[str, Any]:
     return {"deleted": True, "id": memory_id}
 
 
-@app.delete("/api/memories")
+@app.delete("/api/memories", dependencies=[Depends(require_colab_key)])
 def clear_all_memories() -> Dict[str, Any]:
     with get_db() as conn:
         conn.execute("DELETE FROM memories")
@@ -1111,10 +1215,10 @@ async def fetch_ollama_models(base_url: str) -> tuple[List[Dict[str, Any]], int]
     return data.get("models", []), latency_ms
 
 
-@app.post("/api/connection/test")
+@app.post("/api/connection/test", dependencies=[Depends(require_colab_key)])
 async def test_connection(payload: ConnectionTestRequest) -> Dict[str, Any]:
     settings = get_all_settings()
-    target_url = normalize_ollama_url(payload.ollama_url or settings["ollama_url"])
+    target_url = validate_safe_ollama_url(payload.ollama_url or settings["ollama_url"])
     try:
         models, latency_ms = await fetch_ollama_models(target_url)
         return {
@@ -1160,9 +1264,8 @@ async def health_check() -> Dict[str, Any]:
             "model_ready": model_ready,
             "models": model_names,
             "latency_ms": latency_ms,
-            "storage_dir": str(DATA_DIR),
         }
-    except Exception as exc:
+    except Exception:
         return {
             "ok": False,
             "backend": "ok",
@@ -1170,8 +1273,6 @@ async def health_check() -> Dict[str, Any]:
             "default_model": default_model,
             "model_ready": False,
             "models": [],
-            "error": str(exc),
-            "storage_dir": str(DATA_DIR),
         }
 
 
@@ -1193,7 +1294,7 @@ async def list_models() -> Dict[str, Any]:
         }
 
 
-@app.post("/api/models/pull")
+@app.post("/api/models/pull", dependencies=[Depends(require_colab_key)])
 async def pull_model(payload: PullModelRequest, request: Request) -> StreamingResponse:
     settings = get_all_settings()
     ollama_url = normalize_ollama_url(settings["ollama_url"])
@@ -1247,7 +1348,7 @@ async def pull_model(payload: PullModelRequest, request: Request) -> StreamingRe
 
 # --- Conversations CRUD + Manual Compaction ---
 
-@app.get("/api/conversations")
+@app.get("/api/conversations", dependencies=[Depends(require_colab_key)])
 def list_conversations() -> Dict[str, Any]:
     with get_db() as conn:
         rows = conn.execute(
@@ -1262,7 +1363,7 @@ def list_conversations() -> Dict[str, Any]:
     return {"conversations": [dict(r) for r in rows]}
 
 
-@app.post("/api/conversations")
+@app.post("/api/conversations", dependencies=[Depends(require_colab_key)])
 def create_conversation(payload: ConversationCreate) -> Dict[str, Any]:
     settings = get_all_settings()
     conv_id = str(uuid.uuid4())
@@ -1291,7 +1392,7 @@ def create_conversation(payload: ConversationCreate) -> Dict[str, Any]:
     return {"conversation": conv}
 
 
-@app.get("/api/conversations/{conv_id}")
+@app.get("/api/conversations/{conv_id}", dependencies=[Depends(require_colab_key)])
 def get_conversation(conv_id: str) -> Dict[str, Any]:
     with get_db() as conn:
         conv_row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conv_id,)).fetchone()
@@ -1347,7 +1448,7 @@ def get_conversation(conv_id: str) -> Dict[str, Any]:
 
 # --- Universal Document Upload, Preview & Generation ---
 
-@app.post("/api/conversations/{conv_id}/files")
+@app.post("/api/conversations/{conv_id}/files", dependencies=[Depends(require_colab_key)])
 async def upload_conversation_files(
     conv_id: str,
     files: List[UploadFile] = File(...),
@@ -1446,7 +1547,7 @@ async def upload_conversation_files(
     return {"documents": uploaded, "errors": errors}
 
 
-@app.get("/api/conversations/{conv_id}/files")
+@app.get("/api/conversations/{conv_id}/files", dependencies=[Depends(require_colab_key)])
 def list_conversation_files(conv_id: str) -> Dict[str, Any]:
     with get_db() as conn:
         rows = conn.execute(
@@ -1456,7 +1557,7 @@ def list_conversation_files(conv_id: str) -> Dict[str, Any]:
     return {"documents": [serialize_doc_row(r) for r in rows]}
 
 
-@app.get("/api/files/{doc_id}")
+@app.get("/api/files/{doc_id}", dependencies=[Depends(require_colab_key)])
 def get_file_preview(doc_id: str) -> Dict[str, Any]:
     with get_db() as conn:
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
@@ -1471,7 +1572,7 @@ def get_file_preview(doc_id: str) -> Dict[str, Any]:
     return {"document": doc}
 
 
-@app.delete("/api/files/{doc_id}")
+@app.delete("/api/files/{doc_id}", dependencies=[Depends(require_colab_key)])
 def delete_file(doc_id: str) -> Dict[str, Any]:
     with get_db() as conn:
         cur = conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
@@ -1480,7 +1581,7 @@ def delete_file(doc_id: str) -> Dict[str, Any]:
     return {"deleted": True, "id": doc_id}
 
 
-@app.post("/api/documents/generate")
+@app.post("/api/documents/generate", dependencies=[Depends(require_colab_key)])
 def api_generate_document(payload: GenerateDocumentRequest) -> Dict[str, Any]:
     fmt = payload.format.lower().lstrip(".")
     if fmt not in SUPPORTED_OUTPUT_FORMATS:
@@ -1564,32 +1665,32 @@ def download_generated_file(file_id: str, inline: bool = False):
 
 # --- Sandbox, Agent Tools & Eval Harness Endpoints ---
 
-@app.post("/api/sandbox/run")
+@app.post("/api/sandbox/run", dependencies=[Depends(require_colab_key)])
 def api_run_sandbox(payload: SandboxRunRequest) -> Dict[str, Any]:
     return run_python_sandbox(payload.code, timeout_sec=6.0)
 
 
-@app.post("/api/tools/web")
+@app.post("/api/tools/web", dependencies=[Depends(require_colab_key)])
 async def api_tool_web(payload: ToolQueryRequest) -> Dict[str, Any]:
     return await web_search(payload.query)
 
 
-@app.post("/api/tools/cve")
+@app.post("/api/tools/cve", dependencies=[Depends(require_colab_key)])
 async def api_tool_cve(payload: ToolQueryRequest) -> Dict[str, Any]:
     return await lookup_cve(payload.query)
 
 
-@app.post("/api/tools/ip")
+@app.post("/api/tools/ip", dependencies=[Depends(require_colab_key)])
 def api_tool_ip(payload: ToolQueryRequest) -> Dict[str, Any]:
     return inspect_ip_or_cidr(payload.query)
 
 
-@app.post("/api/tools/calc")
+@app.post("/api/tools/calc", dependencies=[Depends(require_colab_key)])
 def api_tool_calc(payload: ToolQueryRequest) -> Dict[str, Any]:
     return safe_calculate(payload.query)
 
 
-@app.get("/api/evals")
+@app.get("/api/evals", dependencies=[Depends(require_colab_key)])
 def api_list_evals() -> Dict[str, Any]:
     with get_db() as conn:
         rows = conn.execute(
@@ -1606,7 +1707,7 @@ def api_list_evals() -> Dict[str, Any]:
     return {"runs": out}
 
 
-@app.post("/api/evals/run")
+@app.post("/api/evals/run", dependencies=[Depends(require_colab_key)])
 async def api_run_evals(payload: EvalRunRequest) -> Dict[str, Any]:
     settings = get_all_settings()
     ollama_url = normalize_ollama_url(settings["ollama_url"])
@@ -1638,7 +1739,7 @@ async def api_run_evals(payload: EvalRunRequest) -> Dict[str, Any]:
     return {"run": report}
 
 
-@app.patch("/api/conversations/{conv_id}")
+@app.patch("/api/conversations/{conv_id}", dependencies=[Depends(require_colab_key)])
 def update_conversation(conv_id: str, payload: ConversationUpdate) -> Dict[str, Any]:
     updates = payload.model_dump(exclude_none=True)
     if not updates:
@@ -1663,7 +1764,7 @@ def update_conversation(conv_id: str, payload: ConversationUpdate) -> Dict[str, 
     return {"conversation": dict(updated)}
 
 
-@app.post("/api/conversations/{conv_id}/compact")
+@app.post("/api/conversations/{conv_id}/compact", dependencies=[Depends(require_colab_key)])
 async def api_compact_conversation(conv_id: str) -> Dict[str, Any]:
     settings = get_all_settings()
     ollama_url = normalize_ollama_url(settings["ollama_url"])
@@ -1682,7 +1783,7 @@ async def api_compact_conversation(conv_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-@app.delete("/api/conversations/{conv_id}")
+@app.delete("/api/conversations/{conv_id}", dependencies=[Depends(require_colab_key)])
 def delete_conversation(conv_id: str) -> Dict[str, Any]:
     with get_db() as conn:
         cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
@@ -1691,14 +1792,14 @@ def delete_conversation(conv_id: str) -> Dict[str, Any]:
     return {"deleted": True, "id": conv_id}
 
 
-@app.delete("/api/conversations")
+@app.delete("/api/conversations", dependencies=[Depends(require_colab_key)])
 def clear_all_conversations() -> Dict[str, Any]:
     with get_db() as conn:
         conn.execute("DELETE FROM conversations")
     return {"cleared": True}
 
 
-@app.patch("/api/messages/{message_id}/rating")
+@app.patch("/api/messages/{message_id}/rating", dependencies=[Depends(require_colab_key)])
 def rate_message(message_id: str, payload: RatingUpdate) -> Dict[str, Any]:
     with get_db() as conn:
         cur = conn.execute(
@@ -1717,23 +1818,16 @@ def sse_event(event_type: str, data: Dict[str, Any]) -> str:
 
 
 @app.post("/api/colab/unlock")
-def api_unlock_colab(payload: Dict[str, Any]) -> Dict[str, Any]:
+def api_unlock_colab(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
     provided = str(payload.get("key") or "").strip()
-    if COLAB_LOCK_KEY and not hmac.compare_digest(provided, COLAB_LOCK_KEY):
-        raise HTTPException(status_code=403, detail="Invalid access key.")
+    verify_colab_access_key(provided, _client_ip(request))
     return {"unlocked": True}
 
 
 @app.post("/api/chat/stream")
 async def chat_stream(payload: ChatStreamRequest, request: Request) -> StreamingResponse:
-    # Enforce passkey lock for all Colab GPU models (Ollama + /image)
-    if COLAB_LOCK_KEY:
-        provided_key = (request.headers.get("x-colab-key") or "").strip()
-        if not hmac.compare_digest(provided_key, COLAB_LOCK_KEY):
-            raise HTTPException(
-                status_code=403,
-                detail="This model is locked. Enter the access key to unlock.",
-            )
+    # Enforce passkey lock + brute-force rate limit for all Colab GPU models (Ollama + /image)
+    require_colab_key(request)
 
     settings = get_all_settings()
     ollama_url = normalize_ollama_url(settings["ollama_url"])

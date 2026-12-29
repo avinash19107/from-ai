@@ -33,31 +33,39 @@ BLOCKED_MODULES = {
 
 BLOCKED_CALLS = {
     "eval", "exec", "compile", "__import__", "open", "input", "breakpoint", "globals", "locals",
+    "getattr", "setattr", "delattr", "vars", "dir", "type", "memoryview", "help", "license", "credits",
 }
 
 
-def static_safety_check(code: str) -> Optional[str]:
-    """AST static analyzer that rejects dangerous imports and calls before sandbox execution."""
+def static_safety_check(code: str, allow_open: bool = False) -> Optional[str]:
+    """AST static analyzer that rejects dangerous imports, reflection, and dunder escapes before sandbox execution."""
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
         return f"SyntaxError on line {exc.lineno}: {exc.msg}"
 
+    disallowed_calls = BLOCKED_CALLS - ({"open"} if allow_open else set())
+    disallowed_modules = BLOCKED_MODULES - ({"pathlib"} if allow_open else set())
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".")[0]
-                if root in BLOCKED_MODULES:
+                if root in disallowed_modules:
                     return f"Blocked import for sandbox safety: '{alias.name}'"
         elif isinstance(node, ast.ImportFrom):
             root = (node.module or "").split(".")[0]
-            if root in BLOCKED_MODULES:
+            if root in disallowed_modules:
                 return f"Blocked import for sandbox safety: '{node.module}'"
+        elif isinstance(node, ast.Attribute):
+            # Prevent classic Python object-hierarchy escapes like ().__class__.__base__.__subclasses__()
+            if node.attr.startswith("__"):
+                return f"Blocked dunder attribute access for sandbox safety: '{node.attr}'"
+            if node.attr in ("system", "popen", "remove", "unlink", "rmdir", "rmtree"):
+                return f"Blocked method access for sandbox safety: '.{node.attr}'"
         elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in BLOCKED_CALLS:
+            if isinstance(node.func, ast.Name) and node.func.id in disallowed_calls:
                 return f"Blocked builtin call for sandbox safety: '{node.func.id}()'"
-            if isinstance(node.func, ast.Attribute) and node.func.attr in ("system", "popen", "remove", "unlink", "rmdir"):
-                return f"Blocked method call for sandbox safety: '.{node.func.attr}()'"
     return None
 
 
@@ -71,27 +79,9 @@ def run_python_sandbox(code: str, timeout_sec: float = 5.0, allow_temp_files: bo
     if len(code) > 40000:
         return {"ok": False, "stdout": "", "stderr": "Code exceeds 40 KB sandbox limit.", "elapsed_ms": 0}
 
-    # For eval harness tests that write ssh_alerts.txt inside the isolated temp dir, allow open() only when explicitly opted-in
-    if not allow_temp_files:
-        violation = static_safety_check(code)
-        if violation:
-            return {"ok": False, "stdout": "", "stderr": violation, "elapsed_ms": 0}
-    else:
-        # Still block network/process/os execution even when temp file I/O is allowed for evals
-        try:
-            tree = ast.parse(code)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        root = alias.name.split(".")[0]
-                        if root in (BLOCKED_MODULES - {"pathlib"}):
-                            return {"ok": False, "stdout": "", "stderr": f"Blocked import: {alias.name}", "elapsed_ms": 0}
-                elif isinstance(node, ast.ImportFrom):
-                    root = (node.module or "").split(".")[0]
-                    if root in (BLOCKED_MODULES - {"pathlib"}):
-                        return {"ok": False, "stdout": "", "stderr": f"Blocked import: {node.module}", "elapsed_ms": 0}
-        except SyntaxError as exc:
-            return {"ok": False, "stdout": "", "stderr": f"SyntaxError line {exc.lineno}: {exc.msg}", "elapsed_ms": 0}
+    violation = static_safety_check(code, allow_open=allow_temp_files)
+    if violation:
+        return {"ok": False, "stdout": "", "stderr": violation, "elapsed_ms": 0}
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="from_sandbox_"))
     script_path = tmp_dir / "snippet.py"
@@ -148,6 +138,12 @@ def safe_calculate(expression: str) -> Dict[str, Any]:
                 return {"ok": False, "error": "Unsupported syntax in math expression."}
             if isinstance(node, ast.Name) and node.id not in _SAFE_MATH_NAMES:
                 return {"ok": False, "error": f"Unknown symbol: {node.id}"}
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+                # Guard against CPU-exhausting power towers like 9**9**9
+                if isinstance(node.right, ast.BinOp) and isinstance(node.right.op, ast.Pow):
+                    return {"ok": False, "error": "Chained exponentiation is not allowed."}
+                if isinstance(node.right, ast.Constant) and isinstance(node.right.value, (int, float)) and abs(node.right.value) > 1000:
+                    return {"ok": False, "error": "Exponent exceeds safe limit (1000)."}
         result = eval(compile(tree, "<calc>", "eval"), {"__builtins__": {}}, _SAFE_MATH_NAMES)
         return {"ok": True, "expression": expr, "result": result}
     except Exception as exc:

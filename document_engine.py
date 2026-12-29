@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB per file
+MAX_PDF_PAGES = 200
+MAX_IMAGE_PIXELS = 40_000_000
 MAX_CHUNK_CHARS = 3200
 CHUNK_OVERLAP_CHARS = 240
 
@@ -182,8 +184,11 @@ def _extract_pdf(file_path: Path) -> Tuple[List[ExtractedSection], Dict[str, Any
             raise ValueError("This PDF is password-protected. Please remove the password and re-upload.")
 
         meta = {k: v for k, v in (doc.metadata or {}).items() if v}
-        page_count = len(doc)
-        meta["pages"] = page_count
+        raw_page_count = len(doc)
+        page_count = min(raw_page_count, MAX_PDF_PAGES)
+        if raw_page_count > MAX_PDF_PAGES:
+            warnings.append(f"PDF truncated to first {MAX_PDF_PAGES} of {raw_page_count} pages for memory safety.")
+        meta["pages"] = raw_page_count
 
         ocr_pages = 0
         for idx in range(page_count):
@@ -467,6 +472,7 @@ def ocr_base64_image(b64_data: str) -> str:
 def _extract_image(file_path: Path) -> Tuple[List[ExtractedSection], Dict[str, Any], str, str, bool, List[str]]:
     from PIL import Image
 
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     warnings: List[str] = []
     try:
         with Image.open(str(file_path)) as img:
@@ -548,6 +554,8 @@ def _extract_text_like(file_path: Path, ext: str) -> Tuple[List[ExtractedSection
         )
 
     if ext == ".xml":
+        if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
+            raise ValueError("XML files containing DOCTYPE or ENTITY declarations are rejected for security.")
         try:
             root = ET.fromstring(text)
             lines = []

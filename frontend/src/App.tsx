@@ -7,7 +7,6 @@ import {
   Delete02Icon,
   Download01Icon,
   Edit02Icon,
-  File02Icon,
   Menu01Icon,
   PlusSignIcon,
   RefreshIcon,
@@ -73,7 +72,6 @@ function isEmbeddingModel(name: string): boolean {
 }
 
 const CONV_CACHE_KEY = 'from-cached-conversations';
-const LOCAL_CLOUD_CONVS_KEY = 'from-local-cloud-conversations';
 const COLAB_KEY_STORAGE = 'from-colab-access-key';
 
 function loadSavedColabKey(): string {
@@ -95,27 +93,6 @@ function loadCachedConversations(): ConversationSummary[] {
     /* ignore */
   }
   return [];
-}
-
-function loadLocalCloudConvs(): ConversationDetail[] {
-  try {
-    const raw = localStorage.getItem(LOCAL_CLOUD_CONVS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed as ConversationDetail[];
-    }
-  } catch {
-    /* ignore */
-  }
-  return [];
-}
-
-function saveLocalCloudConvs(convs: ConversationDetail[]): void {
-  try {
-    localStorage.setItem(LOCAL_CLOUD_CONVS_KEY, JSON.stringify(convs.slice(0, 25)));
-  } catch {
-    /* ignore */
-  }
 }
 
 function toSummary(conv: ConversationDetail): ConversationSummary {
@@ -501,11 +478,11 @@ export default function App() {
     setUnlockBusy(true);
     setUnlockError('');
     try {
-      if (connected) {
-        await api.unlockColabModels(trimmed);
-      } else if (trimmed !== '1234') {
-        throw new Error('Invalid access key.');
+      if (!connected && !isLocalHost() && !getApiBase()) {
+        setUnlockError('This model is currently offline. Use an Open model or try again shortly.');
+        return;
       }
+      await api.unlockColabModels(trimmed);
       try {
         sessionStorage.setItem(COLAB_KEY_STORAGE, trimmed);
       } catch {
@@ -518,9 +495,17 @@ export default function App() {
         setSelectedModel(pendingLockedModel);
         setPendingLockedModel(null);
       }
+      api.listMemories().then(memRes => setMemories(memRes.memories)).catch(() => {});
       showToast('Models unlocked');
-    } catch {
-      setUnlockError('Incorrect access key');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/too many/i.test(msg)) {
+        setUnlockError('Too many attempts. Please wait a minute.');
+      } else if (!connected && /failed to fetch|network|offline/i.test(msg)) {
+        setUnlockError('This model is currently offline. Use an Open model or try again shortly.');
+      } else {
+        setUnlockError('Incorrect access key');
+      }
     } finally {
       setUnlockBusy(false);
     }
@@ -528,10 +513,12 @@ export default function App() {
 
   const bootstrapFromBackend = useCallback(async () => {
     try {
-      // Conversations now live in fast per-user Firebase Firestore; backend only syncs settings & memories
+      // Conversations live in fast per-user Firebase Firestore; backend syncs settings (& memories once unlocked)
       const settingsRes = await api.getSettings();
       setSettings(settingsRes.settings);
-      api.listMemories().then(memRes => setMemories(memRes.memories)).catch(() => {});
+      if (loadSavedColabKey()) {
+        api.listMemories().then(memRes => setMemories(memRes.memories)).catch(() => {});
+      }
     } catch (err) {
       console.error('Bootstrap failed:', err);
     }
@@ -848,6 +835,14 @@ export default function App() {
   const uploadFilesToConversation = useCallback(
     async (files: File[]) => {
       if (!files.length) return;
+      if (!colabUnlocked) {
+        setPendingLockedModel(selectedModel);
+        setUnlockInput('');
+        setUnlockError('');
+        setUnlockModalOpen(true);
+        showToast('Unlock private models to upload files');
+        return;
+      }
       let conv = activeConv;
       if (!conv) {
         conv = await createNewChat('general');
@@ -879,7 +874,7 @@ export default function App() {
         setUploadingState(null);
       }
     },
-    [activeConv, showToast]
+    [activeConv, colabUnlocked, selectedModel, showToast]
   );
 
   const handleAttachFiles = () => {
@@ -1376,6 +1371,13 @@ export default function App() {
   const handlePromptSend = async (text: string, detail: PromptBarSendDetail) => {
     const trimmed = text.trim();
     if (trimmed.startsWith('/remember')) {
+      if (!colabUnlocked) {
+        setPendingLockedModel(selectedModel);
+        setUnlockInput('');
+        setUnlockError('');
+        setUnlockModalOpen(true);
+        return;
+      }
       const fact = trimmed.slice(9).trim();
       if (!fact) {
         showToast('Usage: /remember <fact to remember>');
@@ -1392,6 +1394,13 @@ export default function App() {
     }
 
     if (trimmed === '/compact') {
+      if (!colabUnlocked) {
+        setPendingLockedModel(selectedModel);
+        setUnlockInput('');
+        setUnlockError('');
+        setUnlockModalOpen(true);
+        return;
+      }
       if (!activeConv) {
         showToast('No active conversation to compact');
         return;
@@ -1435,20 +1444,10 @@ export default function App() {
       if (user) saveUserConversation(user.uid, updated).catch(() => {});
       return updated;
     });
-    if (connected) {
+    if (connected && colabUnlocked) {
       api.rateMessage(msgId, rating).catch(() => {});
     }
   };
-
-  // Compute live SignalOrb phase
-  const lastMsg = activeConv?.messages[activeConv.messages.length - 1];
-  const orbState: 'idle' | 'listening' | 'thinking' | 'speaking' = isDictating
-    ? 'listening'
-    : busy
-      ? lastMsg?.content
-        ? 'speaking'
-        : 'thinking'
-      : 'idle';
 
   // Compute live ContextMeter items & limit
   const contextLimit = useMemo(() => {
@@ -2063,7 +2062,7 @@ export default function App() {
                                 showTimer={false}
                               />
                               <p>
-                                {/colab|cloudflare|tunnel|127\.0\.0\.1|ollama|http/i.test(msg.error)
+                                {/colab|cloudflare|tunnel|127\.0\.0\.1|ollama|lhr\.life|trycloudflare/i.test(msg.error)
                                   ? 'Unable to reach FROM right now. Please try again in a moment.'
                                   : msg.error}
                               </p>

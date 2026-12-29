@@ -141,7 +141,13 @@ def ensure_backend(force_restart: bool = False) -> None:
             patch["num_ctx"] = 16384
         if patch:
             log(f"Applying Colab T4 optimal settings: {patch}")
-            requests.put("http://127.0.0.1:8000/api/settings", json=patch, timeout=8)
+            lock_key = os.environ.get("COLAB_LOCK_KEY", "1234").strip()
+            requests.put(
+                "http://127.0.0.1:8000/api/settings",
+                headers={"X-Colab-Key": lock_key},
+                json=patch,
+                timeout=8,
+            )
     except Exception as exc:
         log(f"Settings sync check skipped: {exc}")
 

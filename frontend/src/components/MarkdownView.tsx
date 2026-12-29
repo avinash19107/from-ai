@@ -175,8 +175,11 @@ const MARKDOWN_COMPONENTS: React.ComponentProps<typeof ReactMarkdown>['component
     );
   },
   a({ href, children }) {
+    const safeHref =
+      href && /^(https?:\/\/|mailto:|#|\/)/i.test(href.trim()) ? href.trim() : undefined;
+    if (!safeHref) return <span>{children}</span>;
     return (
-      <a href={href} target="_blank" rel="noreferrer">
+      <a href={safeHref} target="_blank" rel="noopener noreferrer">
         {children}
       </a>
     );
