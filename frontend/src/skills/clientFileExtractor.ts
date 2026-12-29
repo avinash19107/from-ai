@@ -9,6 +9,7 @@ import { saveArtifactBlob } from './artifactStore';
 import type { UploadedDocument } from '../types';
 
 const FULL_TEXT_MEM_CACHE = new Map<string, string>();
+const IMAGE_DATA_URL_CACHE = new Map<string, string>();
 
 export function cacheLocalDocText(docId: string, text: string): void {
   if (!docId || !text) return;
@@ -17,6 +18,48 @@ export function cacheLocalDocText(docId: string, text: string): void {
 
 export function getCachedLocalDocText(docId: string): string {
   return FULL_TEXT_MEM_CACHE.get(docId) || '';
+}
+
+export function getCachedImageDataUrl(docId: string): string {
+  return IMAGE_DATA_URL_CACHE.get(docId) || '';
+}
+
+export async function blobToVisionDataUrl(blob: Blob, docId?: string): Promise<string> {
+  if (docId && IMAGE_DATA_URL_CACHE.has(docId)) {
+    return IMAGE_DATA_URL_CACHE.get(docId)!;
+  }
+  try {
+    // Resize huge camera photos to max 1600px JPEG while keeping text sharp and compact for Vision APIs
+    if (typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
+      const bmp = await createImageBitmap(blob);
+      const maxEdge = 1600;
+      const scale = Math.min(1, maxEdge / Math.max(bmp.width, bmp.height));
+      const w = Math.max(1, Math.round(bmp.width * scale));
+      const h = Math.max(1, Math.round(bmp.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(bmp, 0, 0, w, h);
+        bmp.close();
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
+        if (docId) IMAGE_DATA_URL_CACHE.set(docId, dataUrl);
+        return dataUrl;
+      }
+      bmp.close();
+    }
+  } catch {
+    /* fallback to direct FileReader */
+  }
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Failed to read image'));
+    reader.readAsDataURL(blob);
+  });
+  if (docId && dataUrl) IMAGE_DATA_URL_CACHE.set(docId, dataUrl);
+  return dataUrl;
 }
 
 function getExt(filename: string): string {

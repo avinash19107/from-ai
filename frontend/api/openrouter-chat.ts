@@ -9,12 +9,18 @@ export const config = {
 
 interface ChatMsg {
   role: 'system' | 'user' | 'assistant';
-  content: string;
+  content: string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
+}
+
+interface ImageInput {
+  name?: string;
+  data_url: string;
 }
 
 interface RequestBody {
   model?: string;
-  messages?: ChatMsg[];
+  messages?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+  images?: ImageInput[];
   temperature?: number;
   effort?: string;
   conversation_id?: string;
@@ -211,12 +217,51 @@ export default async function handler(req: Request): Promise<Response> {
         '\nApply the user edits cleanly while preserving untouched sections.'
     );
   }
+  const validImages = (Array.isArray(body.images) ? body.images : [])
+    .filter(
+      img =>
+        img &&
+        typeof img.data_url === 'string' &&
+        /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(img.data_url) &&
+        img.data_url.length <= 2_600_000
+    )
+    .slice(0, 4);
+
   const combinedSystemPrompt = sysParts.join('\n\n');
 
-  const messages: ChatMsg[] =
+  const baseMessages: ChatMsg[] =
     inputMsgs.length > 0 && inputMsgs[0].role === 'system'
       ? [{ role: 'system', content: `${inputMsgs[0].content}\n\n${combinedSystemPrompt}` }, ...inputMsgs.slice(1)]
       : [{ role: 'system', content: combinedSystemPrompt }, ...inputMsgs];
+
+  // Attach uploaded image pixels to the latest user message in standard OpenAI/OpenRouter multimodal format
+  const messages: ChatMsg[] = baseMessages.map(m => ({ ...m }));
+  if (validImages.length > 0) {
+    let targetIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') {
+        targetIdx = i;
+        break;
+      }
+    }
+    if (targetIdx !== -1) {
+      const origText = typeof messages[targetIdx].content === 'string' ? (messages[targetIdx].content as string) : '';
+      const imageNames = validImages.map((img, i) => img.name || `Image ${i + 1}`).join(', ');
+      messages[targetIdx] = {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: `${origText}\n\n[Attached images provided directly for visual reading: ${imageNames}. Read every visible word, question, mark, and table accurately from the images.]`,
+          },
+          ...validImages.map(img => ({
+            type: 'image_url' as const,
+            image_url: { url: img.data_url },
+          })),
+        ],
+      };
+    }
+  }
 
   const assistantMsgId = body.assistant_message_id || crypto.randomUUID();
   const startedAt = Date.now();
@@ -375,19 +420,25 @@ export default async function handler(req: Request): Promise<Response> {
           return { ok: true, emittedAny, evalCount };
         };
 
-        // Build retry cascade for free models so congested upstream providers never break chat
+        // Build retry cascade for free models; when images are attached, prioritize Vision-capable free models!
         const isFreeTier = rawModel === 'openrouter/free' || rawModel.endsWith(':free');
-        const fallbackChain = isFreeTier
-          ? Array.from(
-              new Set([
-                rawModel,
-                'openrouter/free',
-                'nvidia/nemotron-3.5-lightning:free',
-                'google/gemma-4-26b-a4b-it:free',
-                'liquid/lfm-3-1.7b:free',
-              ])
-            )
-          : [rawModel];
+        const visionFallbacks = [
+          'google/gemma-4-31b-it:free',
+          'nvidia/nemotron-3.5-super-vl:free',
+          'google/gemma-4-26b-a4b-it:free',
+          'openrouter/free',
+        ];
+        const textFallbacks = [
+          'openrouter/free',
+          'nvidia/nemotron-3.5-lightning:free',
+          'google/gemma-4-26b-a4b-it:free',
+          'liquid/lfm-3-1.7b:free',
+        ];
+        const fallbackChain = validImages.length > 0
+          ? Array.from(new Set([rawModel, ...visionFallbacks]))
+          : isFreeTier
+            ? Array.from(new Set([rawModel, ...textFallbacks]))
+            : [rawModel];
 
         let result: { ok: boolean; emittedAny: boolean; error?: string; evalCount: number } = {
           ok: false,

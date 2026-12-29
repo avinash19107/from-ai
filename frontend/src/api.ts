@@ -471,6 +471,7 @@ export async function streamOpenRouterEdge(
   body: {
     model: string;
     messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+    images?: Array<{ name?: string; data_url: string }>;
     temperature?: number;
     effort?: string;
     conversation_id?: string;

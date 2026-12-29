@@ -37,7 +37,7 @@ import {
 } from './skills/artifactGenerator';
 import { extractRuleProfile, type ArtifactFormat } from './skills/documentRules';
 import { fetchArtifactBytes, saveArtifactBlob, triggerAuthenticatedDownload } from './skills/artifactStore';
-import { cacheLocalDocText, extractFilesLocallyInBrowser, getCachedLocalDocText } from './skills/clientFileExtractor';
+import { blobToVisionDataUrl, cacheLocalDocText, extractFilesLocallyInBrowser, getCachedLocalDocText } from './skills/clientFileExtractor';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   createUserConversation,
@@ -1580,24 +1580,48 @@ export default function App() {
 
         const docContextParts = (
           await Promise.all(
-            allConvDocs.map(async d => {
-              let body = getCachedLocalDocText(d.id) || d.full_text || d.preview_text || '';
-              if (body.length <= 1850 && connected && colabUnlocked && !d.raw_url?.startsWith('local://')) {
-                try {
-                  const fullRes = await api.getFilePreview(d.id);
-                  const chunks = fullRes.document.chunks || [];
-                  if (chunks.length > 0) {
-                    body = chunks.map(c => `[${c.location}]\n${c.content}`).join('\n\n');
-                    cacheLocalDocText(d.id, body);
+            allConvDocs
+              .filter(d => d.file_kind !== 'image' && !/\.(png|jpe?g|webp)$/i.test(d.filename))
+              .map(async d => {
+                let body = getCachedLocalDocText(d.id) || d.full_text || d.preview_text || '';
+                if (body.length <= 1850 && connected && colabUnlocked && !d.raw_url?.startsWith('local://')) {
+                  try {
+                    const fullRes = await api.getFilePreview(d.id);
+                    const chunks = fullRes.document.chunks || [];
+                    if (chunks.length > 0) {
+                      body = chunks.map(c => `[${c.location}]\n${c.content}`).join('\n\n');
+                      cacheLocalDocText(d.id, body);
+                    }
+                  } catch {
+                    /* keep existing body */
                   }
-                } catch {
-                  /* keep existing body */
                 }
-              }
-              return body ? `[Attached file: ${d.filename} (${d.summary_label})]\n${body.slice(0, 24000)}` : '';
-            })
+                return body ? `[Attached file: ${d.filename} (${d.summary_label})]\n${body.slice(0, 24000)}` : '';
+              })
           )
         ).filter(Boolean);
+
+        // Extract actual image pixels (base64 JPEG data URLs) for up to 4 uploaded images so OpenRouter Vision models read them directly!
+        const imageDocs = allConvDocs
+          .filter(d => d.file_kind === 'image' || /\.(png|jpe?g|webp)$/i.test(d.filename))
+          .slice(-4);
+        const visionImages = (
+          await Promise.all(
+            imageDocs.map(async d => {
+              try {
+                const blob = await fetchArtifactBytes({
+                  id: d.id,
+                  downloadUrl: d.raw_url || `/api/files/${d.id}/raw`,
+                  storage: d.raw_url?.startsWith('local://') ? 'local' : 'server',
+                });
+                const dataUrl = await blobToVisionDataUrl(blob, d.id);
+                return dataUrl ? { name: d.filename, data_url: dataUrl } : null;
+              } catch {
+                return null;
+              }
+            })
+          )
+        ).filter((x): x is { name: string; data_url: string } => Boolean(x));
 
         const baseMsgs = regenerate
           ? priorMsgs
@@ -1624,14 +1648,15 @@ export default function App() {
           {
             model: activeModel,
             messages: edgeMessages,
+            images: visionImages.length > 0 ? visionImages : undefined,
             temperature: parseFloat(settings.temperature) || 0.6,
             effort: activeEffort,
             conversation_id: conv.id,
             user_message_id: tempUserId,
             assistant_message_id: tempAsstId,
             title: edgeTitle,
-            has_uploaded_docs: Boolean(conv.documents?.length),
-            has_uploaded_images: Boolean(conv.documents?.some(d => d.file_kind === 'image')),
+            has_uploaded_docs: allConvDocs.length > 0,
+            has_uploaded_images: visionImages.length > 0 || imageDocs.length > 0,
             latest_artifact: latestArtifact
               ? {
                   id: latestArtifact.id,
