@@ -1567,11 +1567,21 @@ export default function App() {
           .filter(m => !m.streaming && m.content)
           .slice(0, regenerate && conv.messages.at(-1)?.role === 'assistant' ? -1 : undefined)
           .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+
+        // Gather ALL conversation docs (top-level + attached inside earlier user messages, deduplicated by id)
+        const docById = new Map<string, UploadedDocument>();
+        for (const d of conv.documents || []) docById.set(d.id, d);
+        for (const m of conv.messages || []) {
+          for (const d of m.documents || []) {
+            if (!docById.has(d.id)) docById.set(d.id, d);
+          }
+        }
+        const allConvDocs = Array.from(docById.values());
+
         const docContextParts = (
           await Promise.all(
-            (conv.documents || []).map(async d => {
+            allConvDocs.map(async d => {
               let body = getCachedLocalDocText(d.id) || d.full_text || d.preview_text || '';
-              // If an older uploaded doc was truncated in storage, hydrate full chunks from backend automatically
               if (body.length <= 1850 && connected && colabUnlocked && !d.raw_url?.startsWith('local://')) {
                 try {
                   const fullRes = await api.getFilePreview(d.id);
@@ -1588,13 +1598,24 @@ export default function App() {
             })
           )
         ).filter(Boolean);
-        const edgeUserContent =
-          docContextParts.length > 0
-            ? `${docContextParts.join('\n\n')}\n\n---\nUser request:\n${displayUserContent}`
-            : displayUserContent;
-        const edgeMessages = regenerate
+
+        const baseMsgs = regenerate
           ? priorMsgs
-          : [...priorMsgs, { role: 'user' as const, content: edgeUserContent }];
+          : [...priorMsgs, { role: 'user' as const, content: displayUserContent }];
+
+        // Always attach full extracted file context on EVERY turn (including Regenerate!)
+        const edgeMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> =
+          docContextParts.length > 0
+            ? [
+                {
+                  role: 'system',
+                  content:
+                    '[Uploaded Conversation Documents — Full Extracted Text Including All Tables & Questions]\n\n' +
+                    docContextParts.join('\n\n'),
+                },
+                ...baseMsgs,
+              ]
+            : baseMsgs;
         const edgeTitle =
           conv.title === 'New Chat' && displayUserContent
             ? displayUserContent.trim().replace(/\s+/g, ' ').slice(0, 48)

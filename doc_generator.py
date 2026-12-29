@@ -28,7 +28,7 @@ from doc_rules_engine import (
 
 SUPPORTED_OUTPUT_FORMATS = {"pptx", "docx", "pdf", "xlsx", "csv", "md", "txt", "html", "json", "svg"}
 
-DOC_BLOCK_PATTERN = re.compile(r"```from-doc\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+DOC_BLOCK_PATTERN = re.compile(r"```(?:from-doc|json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 CHART_BLOCK_PATTERN = re.compile(r"```from-chart\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 DIAGRAM_BLOCK_PATTERN = re.compile(r"```from-diagram\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
@@ -60,28 +60,63 @@ def _parse_json_blocks(pattern: re.Pattern, text: str) -> List[Dict[str, Any]]:
     return specs
 
 
+def _is_doc_artifact_spec(parsed: Dict[str, Any]) -> bool:
+    fmt = str(parsed.get("format", "")).lower().lstrip(".")
+    if fmt not in SUPPORTED_OUTPUT_FORMATS:
+        return False
+    return any(
+        k in parsed
+        for k in ("sections", "slides", "sheets", "markdown", "content", "data", "title", "filename")
+    )
+
+
 def extract_doc_requests(text: str) -> List[Dict[str, Any]]:
-    """Finds all ```from-doc { ... } ``` JSON specifications inside an assistant reply."""
+    """Finds all ```from-doc or ```json document artifact specifications inside an assistant reply."""
     return [
         s
         for s in _parse_json_blocks(DOC_BLOCK_PATTERN, text)
-        if str(s.get("format", "")).lower().lstrip(".") in SUPPORTED_OUTPUT_FORMATS
+        if _is_doc_artifact_spec(s)
     ]
 
 
 def extract_chart_requests(text: str) -> List[Dict[str, Any]]:
-    """Finds all ```from-chart { ... } ``` JSON specifications inside an assistant reply."""
-    return _parse_json_blocks(CHART_BLOCK_PATTERN, text)
+    """Finds all ```from-chart (or chart JSON) specifications inside an assistant reply."""
+    found = _parse_json_blocks(CHART_BLOCK_PATTERN, text)
+    if not found:
+        for s in _parse_json_blocks(DOC_BLOCK_PATTERN, text):
+            if s.get("chart_type") and s.get("series") and not _is_doc_artifact_spec(s):
+                found.append(s)
+    return found
 
 
 def extract_diagram_requests(text: str) -> List[Dict[str, Any]]:
-    """Finds all ```from-diagram { ... } ``` JSON specifications inside an assistant reply."""
-    return _parse_json_blocks(DIAGRAM_BLOCK_PATTERN, text)
+    """Finds all ```from-diagram (or diagram JSON) specifications inside an assistant reply."""
+    found = _parse_json_blocks(DIAGRAM_BLOCK_PATTERN, text)
+    if not found:
+        for s in _parse_json_blocks(DOC_BLOCK_PATTERN, text):
+            if s.get("diagram_type") and s.get("nodes") and not _is_doc_artifact_spec(s):
+                found.append(s)
+    return found
 
 
 def strip_doc_blocks(text: str) -> str:
-    """Strips raw ```from-doc / from-chart / from-diagram JSON blocks from displayed chat text."""
-    out = DOC_BLOCK_PATTERN.sub("", text or "")
+    """Strips materialized ```from-doc / chart / diagram JSON blocks from displayed chat text while keeping normal code JSON blocks intact."""
+    def _strip_if_artifact(match: re.Match) -> str:
+        raw_json = match.group(1).strip()
+        cleaned = re.sub(r",\s*([}\]])", r"\1", raw_json)
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict) and (
+                _is_doc_artifact_spec(parsed)
+                or (parsed.get("chart_type") and parsed.get("series"))
+                or (parsed.get("diagram_type") and parsed.get("nodes"))
+            ):
+                return ""
+        except json.JSONDecodeError:
+            pass
+        return match.group(0)
+
+    out = DOC_BLOCK_PATTERN.sub(_strip_if_artifact, text or "")
     out = CHART_BLOCK_PATTERN.sub("", out)
     out = DIAGRAM_BLOCK_PATTERN.sub("", out)
     return out.strip()

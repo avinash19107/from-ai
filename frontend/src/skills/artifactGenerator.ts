@@ -98,7 +98,7 @@ const SUPPORTED_FORMATS = new Set<string>([
   'svg',
 ]);
 
-const DOC_BLOCK_RE = /```from-doc\s*(\{[\s\S]*?\})\s*```/gi;
+const DOC_BLOCK_RE = /```(?:from-doc|json)?\s*(\{[\s\S]*?\})\s*```/gi;
 const CHART_BLOCK_RE = /```from-chart\s*(\{[\s\S]*?\})\s*```/gi;
 const DIAGRAM_BLOCK_RE = /```from-diagram\s*(\{[\s\S]*?\})\s*```/gi;
 
@@ -125,6 +125,21 @@ function parseJsonBlocks(re: RegExp, text: string): Array<Record<string, unknown
   return results;
 }
 
+function isDocArtifactSpec(raw: Record<string, unknown>): boolean {
+  const fmt = String(raw.format || '').toLowerCase().replace(/^\./, '');
+  if (!SUPPORTED_FORMATS.has(fmt)) return false;
+  return (
+    'sections' in raw ||
+    'slides' in raw ||
+    'sheets' in raw ||
+    'markdown' in raw ||
+    'content' in raw ||
+    'data' in raw ||
+    'title' in raw ||
+    'filename' in raw
+  );
+}
+
 export function extractAllArtifactSpecs(
   assistantText: string,
   userPrompt: string,
@@ -134,11 +149,29 @@ export function extractAllArtifactSpecs(
   const out: Array<{ spec: ArtifactSpec; skillId: string }> = [];
 
   for (const raw of parseJsonBlocks(DOC_BLOCK_RE, assistantText)) {
-    const fmt = String(raw.format || '').toLowerCase().replace(/^\./, '');
-    if (SUPPORTED_FORMATS.has(fmt)) {
+    if (isDocArtifactSpec(raw)) {
+      const fmt = String(raw.format || '').toLowerCase().replace(/^\./, '');
       out.push({
         spec: { ...(raw as unknown as ArtifactSpec), format: fmt as ArtifactFormat },
         skillId: formatToSkillId(fmt),
+      });
+    } else if (raw.chart_type && raw.series) {
+      out.push({
+        spec: {
+          ...(raw as unknown as ArtifactSpec),
+          format: 'svg',
+          filename: String(raw.filename || raw.title || 'chart'),
+        },
+        skillId: 'chart-graph-generator',
+      });
+    } else if (raw.diagram_type && raw.nodes) {
+      out.push({
+        spec: {
+          ...(raw as unknown as ArtifactSpec),
+          format: 'svg',
+          filename: String(raw.filename || raw.title || 'diagram'),
+        },
+        skillId: 'diagram-flowchart-generator',
       });
     }
   }
@@ -185,14 +218,28 @@ export function extractAllArtifactSpecs(
     }
   }
 
-  // Suppress user-prompt unused lint cleanly
   void userPrompt;
   return out;
 }
 
 export function stripAllArtifactBlocks(text: string): string {
   return (text || '')
-    .replace(DOC_BLOCK_RE, '')
+    .replace(DOC_BLOCK_RE, (full, jsonStr: string) => {
+      try {
+        const parsed = JSON.parse(jsonStr.trim().replace(/,\s*([}\]])/g, '$1')) as Record<string, unknown>;
+        if (
+          parsed &&
+          (isDocArtifactSpec(parsed) ||
+            (parsed.chart_type && parsed.series) ||
+            (parsed.diagram_type && parsed.nodes))
+        ) {
+          return '';
+        }
+      } catch {
+        /* keep non-artifact json */
+      }
+      return full;
+    })
     .replace(CHART_BLOCK_RE, '')
     .replace(DIAGRAM_BLOCK_RE, '')
     .trim();
