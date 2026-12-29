@@ -238,6 +238,17 @@ async function extractTextFromFile(file: File, ext: string): Promise<{ text: str
   };
 }
 
+export async function extractTextFromStoredBlob(blob: Blob, filename: string): Promise<string> {
+  try {
+    const ext = getExt(filename);
+    const fileObj = blob instanceof File ? blob : new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+    const { text } = await extractTextFromFile(fileObj, ext);
+    return text || '';
+  } catch {
+    return '';
+  }
+}
+
 export async function extractFilesLocallyInBrowser(
   convId: string,
   files: File[],

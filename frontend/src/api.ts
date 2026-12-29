@@ -116,6 +116,17 @@ export const api = {
       return { enabled: false, models: [] };
     }
   },
+  listGeminiEdgeModels: async (): Promise<OpenRouterModelsResponse> => {
+    try {
+      const res = await fetch('/api/gemini-models', { cache: 'no-store' });
+      if (!res.ok) return { enabled: false, models: [] };
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) return { enabled: false, models: [] };
+      return (await res.json()) as OpenRouterModelsResponse;
+    } catch {
+      return { enabled: false, models: [] };
+    }
+  },
   listConversations: () => jsonFetch<{ conversations: ConversationSummary[] }>('/api/conversations'),
   createConversation: (payload: {
     title?: string;
@@ -493,6 +504,43 @@ export async function streamOpenRouterEdge(
 ): Promise<void> {
   const idToken = await auth.currentUser?.getIdToken().catch(() => '');
   const response = await fetch('/api/openrouter-chat', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+  await consumeFromSse(response, handlers);
+}
+
+export async function streamGeminiEdge(
+  body: {
+    model: string;
+    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+    images?: Array<{ name?: string; data_url: string }>;
+    temperature?: number;
+    effort?: string;
+    conversation_id?: string;
+    user_message_id?: string;
+    assistant_message_id?: string;
+    title?: string | null;
+    has_uploaded_docs?: boolean;
+    has_uploaded_images?: boolean;
+    latest_artifact?: {
+      id?: string;
+      filename?: string;
+      format?: string;
+      version?: number;
+      spec?: Record<string, unknown> | null;
+    } | null;
+  },
+  handlers: StreamHandlers,
+  signal: AbortSignal
+): Promise<void> {
+  const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+  const response = await fetch('/api/gemini-chat', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

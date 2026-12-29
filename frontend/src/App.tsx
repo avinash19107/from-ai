@@ -27,7 +27,7 @@ import PromptBar, {
 import PeekRating from './components/reactbits/PeekRating';
 import ThoughtLine from './components/reactbits/ThoughtLine';
 
-import { api, streamChat, streamOpenRouterEdge, type OpenRouterModelOption } from './api';
+import { api, streamChat, streamGeminiEdge, streamOpenRouterEdge, type OpenRouterModelOption } from './api';
 import type { ActivePreviewTarget } from './components/artifacts/ArtifactPanel';
 import {
   extractAllArtifactSpecs,
@@ -36,8 +36,14 @@ import {
   type ArtifactSpec,
 } from './skills/artifactGenerator';
 import { extractRuleProfile, type ArtifactFormat } from './skills/documentRules';
-import { fetchArtifactBytes, saveArtifactBlob, triggerAuthenticatedDownload } from './skills/artifactStore';
-import { blobToVisionDataUrl, cacheLocalDocText, extractFilesLocallyInBrowser, getCachedLocalDocText } from './skills/clientFileExtractor';
+import { fetchArtifactBytes, loadArtifactBlob, saveArtifactBlob, triggerAuthenticatedDownload } from './skills/artifactStore';
+import {
+  blobToVisionDataUrl,
+  cacheLocalDocText,
+  extractFilesLocallyInBrowser,
+  extractTextFromStoredBlob,
+  getCachedLocalDocText,
+} from './skills/clientFileExtractor';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   createUserConversation,
@@ -165,6 +171,14 @@ function isOpenRouterModel(modelKey: string): boolean {
   return modelKey.toLowerCase().startsWith('or:');
 }
 
+function isGeminiModel(modelKey: string): boolean {
+  return modelKey.toLowerCase().startsWith('gm:');
+}
+
+function isCloudModel(modelKey: string): boolean {
+  return isOpenRouterModel(modelKey) || isGeminiModel(modelKey);
+}
+
 const DEFAULT_SETTINGS: AppSettings = {
   ollama_url: 'http://127.0.0.1:11434',
   default_model: 'qwen3.5:9b-q4_K_M',
@@ -213,10 +227,14 @@ function formatShortModelName(raw: string, openRouterList?: OpenRouterModelOptio
     const found = openRouterList.find(m => m.id === raw);
     if (found) return found.name;
   }
-  const cleanRaw = raw.replace(/^or:/i, '');
+  const cleanRaw = raw.replace(/^(?:or|gm):/i, '');
   const slug = cleanRaw.includes('/') ? cleanRaw.split('/').pop() || cleanRaw : cleanRaw;
   const base = slug.split(':')[0].trim();
   const known: Record<string, string> = {
+    'gemini-2.5-pro': 'Gemini 2.5 Pro',
+    'gemini-2.5-flash': 'Gemini 2.5 Flash',
+    'gemini-2.5-flash-lite': 'Gemini 2.5 Flash Lite',
+    'gemini-2.0-flash': 'Gemini 2.0 Flash',
     'qwen3.5': 'Qwen 3.5',
     qwen3: 'Qwen 3',
     'qwen2.5': 'Qwen 2.5',
@@ -478,34 +496,37 @@ export default function App() {
     }
   };
 
-  // Preload MarkdownView chunk silently during idle & load unlocked OpenRouter models (24/7)
+  // Preload MarkdownView chunk silently during idle & load 24/7 Gemini + OpenRouter cloud models
   useEffect(() => {
     const id = window.setTimeout(() => {
       import('./components/MarkdownView').catch(() => {});
     }, 350);
-    api
-      .listOpenRouterEdgeModels()
-      .then(res => {
-        if (res.enabled && res.models.length > 0) {
-          setOpenRouterViaEdge(true);
-          setOpenRouterModels(res.models);
-        }
-      })
-      .catch(() => {});
+    Promise.all([
+      api.listGeminiEdgeModels().catch(() => ({ enabled: false, models: [] as OpenRouterModelOption[] })),
+      api.listOpenRouterEdgeModels().catch(() => ({ enabled: false, models: [] as OpenRouterModelOption[] })),
+    ]).then(([gmRes, orRes]) => {
+      const merged: OpenRouterModelOption[] = [];
+      if (gmRes.enabled && gmRes.models.length > 0) merged.push(...gmRes.models);
+      if (orRes.enabled && orRes.models.length > 0) merged.push(...orRes.models);
+      if (merged.length > 0) {
+        setOpenRouterViaEdge(true);
+        setOpenRouterModels(merged);
+      }
+    });
     return () => window.clearTimeout(id);
   }, []);
 
-  // Default unlocked users to an OpenRouter model so visitors can chat immediately with zero lock screen
+  // Default unlocked users to a 24/7 Cloud model (Gemini / OpenRouter) so visitors can chat immediately with zero lock screen
   const cloudOnlyMode = !connected && openRouterViaEdge && openRouterModels.length > 0;
   useEffect(() => {
-    if (openRouterModels.length > 0 && !colabUnlocked && !isOpenRouterModel(selectedModel)) {
+    if (openRouterModels.length > 0 && !colabUnlocked && !isCloudModel(selectedModel)) {
       setSelectedModel(openRouterModels[0].id);
     }
   }, [colabUnlocked, openRouterModels, selectedModel]);
 
   const handleModelSelect = useCallback(
     (key: string): boolean => {
-      if (isOpenRouterModel(key)) {
+      if (isCloudModel(key)) {
         setSelectedModel(key);
         return true;
       }
@@ -800,7 +821,7 @@ export default function App() {
     const cached = convCacheRef.current.get(id);
     if (cached) {
       setActiveConv(cached);
-      if (isOpenRouterModel(cached.model) || colabUnlocked) {
+      if (isCloudModel(cached.model) || colabUnlocked) {
         setSelectedModel(cached.model || settings.default_model);
       }
       setSwitchingConvId(null);
@@ -815,7 +836,7 @@ export default function App() {
         convCacheRef.current.set(id, detail);
         if (selectReqIdRef.current === reqId) {
           setActiveConv(detail);
-          if (isOpenRouterModel(detail.model) || colabUnlocked) {
+          if (isCloudModel(detail.model) || colabUnlocked) {
             setSelectedModel(detail.model || settings.default_model);
           }
         }
@@ -831,7 +852,7 @@ export default function App() {
     if (busy || !user) return null;
     const nowIso = new Date().toISOString();
     const modelId =
-      colabUnlocked || isOpenRouterModel(selectedModel)
+      colabUnlocked || isCloudModel(selectedModel)
         ? selectedModel || settings.default_model
         : openRouterModels[0]?.id || settings.default_model;
     const newConv: ConversationDetail = {
@@ -1203,8 +1224,8 @@ export default function App() {
     const activeEffort = effortOverride || effort;
     const expandedMessage = regenerate ? '' : expandSlashCommand(rawText);
 
-    // Block Colab GPU models & /image unless unlocked with access key (OpenRouter models have NO lock)
-    const wantsColab = !isOpenRouterModel(activeModel) || expandedMessage.trim().toLowerCase().startsWith('/image');
+    // Block Colab GPU models & /image unless unlocked with access key (Gemini & OpenRouter models have NO lock)
+    const wantsColab = !isCloudModel(activeModel) || expandedMessage.trim().toLowerCase().startsWith('/image');
     if (wantsColab && !colabUnlocked) {
       setPendingLockedModel(activeModel);
       setUnlockInput('');
@@ -1325,7 +1346,8 @@ export default function App() {
       }
     };
 
-    const useEdgeProxy = isOpenRouterModel(activeModel) && openRouterViaEdge;
+    const useEdgeProxy = isCloudModel(activeModel) && openRouterViaEdge;
+    const useGeminiEdge = isGeminiModel(activeModel);
     let streamedFullText = '';
 
     // Find latest artifact in this conversation so edits preserve untouched sections & version cleanly
@@ -1584,19 +1606,35 @@ export default function App() {
               .filter(d => d.file_kind !== 'image' && !/\.(png|jpe?g|webp)$/i.test(d.filename))
               .map(async d => {
                 let body = getCachedLocalDocText(d.id) || d.full_text || d.preview_text || '';
-                if (body.length <= 1850 && connected && colabUnlocked && !d.raw_url?.startsWith('local://')) {
+                if (body.length <= 1850) {
+                  // 1. Try local IndexedDB raw blob re-extraction first (works 24/7 even without Colab!)
                   try {
-                    const fullRes = await api.getFilePreview(d.id);
-                    const chunks = fullRes.document.chunks || [];
-                    if (chunks.length > 0) {
-                      body = chunks.map(c => `[${c.location}]\n${c.content}`).join('\n\n');
-                      cacheLocalDocText(d.id, body);
+                    const localBlob = await loadArtifactBlob(d.id);
+                    if (localBlob && localBlob.size > 0) {
+                      const reExtracted = await extractTextFromStoredBlob(localBlob, d.filename);
+                      if (reExtracted.length > body.length) {
+                        body = reExtracted;
+                        cacheLocalDocText(d.id, body);
+                      }
                     }
                   } catch {
-                    /* keep existing body */
+                    /* ignore */
+                  }
+                  // 2. Fallback to Colab backend full chunks if unlocked & online
+                  if (body.length <= 1850 && connected && colabUnlocked && !d.raw_url?.startsWith('local://')) {
+                    try {
+                      const fullRes = await api.getFilePreview(d.id);
+                      const chunks = fullRes.document.chunks || [];
+                      if (chunks.length > 0) {
+                        body = chunks.map(c => `[${c.location}]\n${c.content}`).join('\n\n');
+                        cacheLocalDocText(d.id, body);
+                      }
+                    } catch {
+                      /* keep existing body */
+                    }
                   }
                 }
-                return body ? `[Attached file: ${d.filename} (${d.summary_label})]\n${body.slice(0, 24000)}` : '';
+                return body ? `[Attached file: ${d.filename} (${d.summary_label})]\n${body.slice(0, 32000)}` : '';
               })
           )
         ).filter(Boolean);
@@ -1644,43 +1682,51 @@ export default function App() {
           conv.title === 'New Chat' && displayUserContent
             ? displayUserContent.trim().replace(/\s+/g, ' ').slice(0, 48)
             : null;
-        await streamOpenRouterEdge(
-          {
-            model: activeModel,
-            messages: edgeMessages,
-            images: visionImages.length > 0 ? visionImages : undefined,
-            temperature: parseFloat(settings.temperature) || 0.6,
-            effort: activeEffort,
-            conversation_id: conv.id,
-            user_message_id: tempUserId,
-            assistant_message_id: tempAsstId,
-            title: edgeTitle,
-            has_uploaded_docs: allConvDocs.length > 0,
-            has_uploaded_images: visionImages.length > 0 || imageDocs.length > 0,
-            latest_artifact: latestArtifact
-              ? {
-                  id: latestArtifact.id,
-                  filename: latestArtifact.filename,
-                  format: latestArtifact.format,
-                  version: latestArtifact.version || 1,
-                  spec: latestArtifact.spec || null,
-                }
-              : null,
-          },
-          streamHandlers,
-          controller.signal
-        );
+        const edgePayload = {
+          model: activeModel,
+          messages: edgeMessages,
+          images: visionImages.length > 0 ? visionImages : undefined,
+          temperature: parseFloat(settings.temperature) || 0.6,
+          effort: activeEffort,
+          conversation_id: conv.id,
+          user_message_id: tempUserId,
+          assistant_message_id: tempAsstId,
+          title: edgeTitle,
+          has_uploaded_docs: allConvDocs.length > 0,
+          has_uploaded_images: visionImages.length > 0 || imageDocs.length > 0,
+          latest_artifact: latestArtifact
+            ? {
+                id: latestArtifact.id,
+                filename: latestArtifact.filename,
+                format: latestArtifact.format,
+                version: latestArtifact.version || 1,
+                spec: latestArtifact.spec || null,
+              }
+            : null,
+        };
+        if (useGeminiEdge) {
+          await streamGeminiEdge(edgePayload, streamHandlers, controller.signal);
+        } else {
+          await streamOpenRouterEdge(edgePayload, streamHandlers, controller.signal);
+        }
       } else {
         const priorForColab = (conv.messages || [])
           .filter(m => !m.streaming && m.content)
           .slice(0, regenerate && conv.messages.at(-1)?.role === 'assistant' ? -1 : undefined)
           .slice(-20)
           .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }));
-        const localStagedAttachments = stagedDocs
-          .filter(d => d.raw_url?.startsWith('local://'))
+        // Include ALL locally-extracted conversation docs across follow-up turns too (never drop context after turn 1!)
+        const allLocalDocs = Array.from(
+          new Map(
+            [...(conv.documents || []), ...(conv.messages || []).flatMap(m => m.documents || [])]
+              .filter(d => d.raw_url?.startsWith('local://') && d.file_kind !== 'image')
+              .map(d => [d.id, d])
+          ).values()
+        );
+        const localStagedAttachments = allLocalDocs
           .map(d => ({
             name: d.filename,
-            content: (getCachedLocalDocText(d.id) || d.preview_text || '').slice(0, 24000),
+            content: (getCachedLocalDocText(d.id) || d.full_text || d.preview_text || '').slice(0, 24000),
           }))
           .filter(a => a.content.length > 0);
         const serverStagedDocIds = stagedDocs
@@ -1881,13 +1927,13 @@ export default function App() {
 
   const promptBarModels = useMemo<PromptBarModel[]>(() => {
     const byName = new Map<string, PromptBarModel>();
-    // Unlocked OpenRouter models first (no passkey needed)
+    // Unlocked 24/7 Cloud models (Gemini & OpenRouter) first
     for (const orModel of openRouterModels) {
       if (!byName.has(orModel.id)) {
         byName.set(orModel.id, {
           key: orModel.id,
           name: orModel.name,
-          tag: 'Open',
+          tag: orModel.tag || 'Open',
         });
       }
     }
@@ -1906,7 +1952,13 @@ export default function App() {
       byName.set(selectedModel, {
         key: selectedModel,
         name: formatShortModelName(selectedModel, openRouterModels),
-        tag: isOpenRouterModel(selectedModel) ? 'Open' : colabUnlocked ? 'Live' : '🔒 Locked',
+        tag: isGeminiModel(selectedModel)
+          ? 'Gemini'
+          : isOpenRouterModel(selectedModel)
+            ? 'Open'
+            : colabUnlocked
+              ? 'Live'
+              : '🔒 Locked',
       });
     }
     return Array.from(byName.values());
@@ -2147,7 +2199,7 @@ export default function App() {
                 </strong>
                 <span>
                   {recoveryPhase === 'connected'
-                    ? `${formatShortModelName(selectedModel, openRouterModels)}${!isOpenRouterModel(selectedModel) && latencyMs != null ? ` · ${latencyMs}ms` : ''}`
+                    ? `${formatShortModelName(selectedModel, openRouterModels)}${!isCloudModel(selectedModel) && latencyMs != null ? ` · ${latencyMs}ms` : ''}`
                     : cloudOnlyMode
                       ? formatShortModelName(selectedModel, openRouterModels)
                       : recoveryNote}
