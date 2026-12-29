@@ -28,9 +28,24 @@ from pydantic import BaseModel, Field
 from doc_generator import (
     SUPPORTED_OUTPUT_FORMATS,
     detect_requested_output_format,
+    extract_chart_requests,
+    extract_diagram_requests,
     extract_doc_requests,
     generate_document_file,
+    generate_validated_artifact,
     strip_doc_blocks,
+)
+from doc_rules_engine import (
+    DocumentRuleProfile,
+    EXISTING_FROM_DOC_RULES,
+    build_rules_prompt,
+    detect_requested_formats,
+    extract_rule_profile,
+)
+from skills_registry import (
+    activate_skills,
+    build_skills_prompt_block,
+    list_skills,
 )
 from document_engine import (
     chunk_sections,
@@ -63,6 +78,7 @@ from tools_engine import (
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("FROM_DATA_DIR") or (BASE_DIR / "data")).resolve()
 GENERATED_DIR = DATA_DIR / "generated"
+UPLOADS_DIR = DATA_DIR / "uploads"
 STATIC_DIR = BASE_DIR / "static"
 DRIVE_DB_PATH = DATA_DIR / "from_chat.db"
 
@@ -78,6 +94,7 @@ else:
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 _SYNC_LOCK = threading.Lock()
@@ -550,6 +567,22 @@ def init_db() -> None:
         doc_cols = {row["name"] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
         if "message_id" not in doc_cols:
             conn.execute("ALTER TABLE documents ADD COLUMN message_id TEXT NOT NULL DEFAULT ''")
+        if "file_path" not in doc_cols:
+            conn.execute("ALTER TABLE documents ADD COLUMN file_path TEXT NOT NULL DEFAULT ''")
+
+        gen_cols = {row["name"] for row in conn.execute("PRAGMA table_info(generated_files)").fetchall()}
+        if "version" not in gen_cols:
+            conn.execute("ALTER TABLE generated_files ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+        if "parent_id" not in gen_cols:
+            conn.execute("ALTER TABLE generated_files ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''")
+        if "skill_id" not in gen_cols:
+            conn.execute("ALTER TABLE generated_files ADD COLUMN skill_id TEXT NOT NULL DEFAULT ''")
+        if "rule_profile" not in gen_cols:
+            conn.execute("ALTER TABLE generated_files ADD COLUMN rule_profile TEXT NOT NULL DEFAULT ''")
+        if "validation_json" not in gen_cols:
+            conn.execute("ALTER TABLE generated_files ADD COLUMN validation_json TEXT NOT NULL DEFAULT '{}'")
+        if "spec_json" not in gen_cols:
+            conn.execute("ALTER TABLE generated_files ADD COLUMN spec_json TEXT NOT NULL DEFAULT '{}'")
 
         chunk_cols = {row["name"] for row in conn.execute("PRAGMA table_info(document_chunks)").fetchall()}
         if "embedding" not in chunk_cols:
@@ -951,9 +984,42 @@ class GenerateDocumentRequest(BaseModel):
     title: Optional[str] = None
     subtitle: Optional[str] = None
     markdown: Optional[str] = None
+    content: Optional[str] = None
+    data: Optional[Any] = None
+    style: Optional[Dict[str, Any]] = None
     sections: Optional[List[Dict[str, Any]]] = None
     slides: Optional[List[Dict[str, Any]]] = None
     sheets: Optional[List[Dict[str, Any]]] = None
+    chart: Optional[Dict[str, Any]] = None
+    diagram: Optional[Dict[str, Any]] = None
+    skill_id: Optional[str] = None
+    parent_id: Optional[str] = None
+    version: Optional[int] = 1
+    user_prompt: Optional[str] = None
+
+
+class SkillPlanRequest(BaseModel):
+    prompt: str
+    has_uploaded_docs: bool = False
+    has_uploaded_images: bool = False
+
+
+class ArtifactConvertRequest(BaseModel):
+    target_format: str
+    replace: bool = False
+
+
+class ArtifactEditRequest(BaseModel):
+    title: Optional[str] = None
+    subtitle: Optional[str] = None
+    style: Optional[Dict[str, Any]] = None
+    sections: Optional[List[Dict[str, Any]]] = None
+    slides: Optional[List[Dict[str, Any]]] = None
+    sheets: Optional[List[Dict[str, Any]]] = None
+    markdown: Optional[str] = None
+    content: Optional[str] = None
+    replace: bool = False
+    user_prompt: Optional[str] = None
 
 
 async def model_supports_vision(ollama_url: str, model: str) -> bool:
@@ -994,6 +1060,7 @@ async def model_supports_vision(ollama_url: str, model: str) -> bool:
 def serialize_doc_row(row: sqlite3.Row) -> Dict[str, Any]:
     d = dict(row)
     d.pop("image_b64", None)
+    raw_path = d.pop("file_path", "")
     try:
         d["metadata"] = json.loads(d.pop("metadata_json") or "{}")
     except Exception:
@@ -1003,7 +1070,37 @@ def serialize_doc_row(row: sqlite3.Row) -> Dict[str, Any]:
     except Exception:
         d["warnings"] = []
     d["ocr_used"] = bool(d.get("ocr_used"))
+    if raw_path or (UPLOADS_DIR / f"{d.get('id', '')}{d.get('extension', '')}").is_file():
+        d["raw_url"] = f"/api/files/{d['id']}/raw"
     return d
+
+
+def serialize_artifact_row(row: sqlite3.Row) -> Dict[str, Any]:
+    d = dict(row)
+    val_raw = d.pop("validation_json", "{}")
+    spec_raw = d.pop("spec_json", "{}")
+    try:
+        validation = json.loads(val_raw or "{}")
+    except Exception:
+        validation = {}
+    try:
+        spec = json.loads(spec_raw or "{}")
+    except Exception:
+        spec = {}
+    return {
+        "id": d["id"],
+        "filename": d["filename"],
+        "format": d["format"],
+        "size_bytes": d["size_bytes"],
+        "version": d.get("version", 1) or 1,
+        "parent_id": d.get("parent_id", "") or "",
+        "skill_id": d.get("skill_id", "") or "",
+        "rule_profile": d.get("rule_profile", "") or "",
+        "validation": validation,
+        "spec": spec if spec else None,
+        "download_url": f"/api/generated/{d['id']}/download",
+        "preview_url": f"/api/generated/{d['id']}/download?inline=1",
+    }
 
 
 class InlineThinkParser:
@@ -1413,9 +1510,7 @@ def get_conversation(conv_id: str) -> Dict[str, Any]:
 
     gen_by_msg: Dict[str, List[Dict[str, Any]]] = {}
     for g in gen_rows:
-        gd = dict(g)
-        gd["download_url"] = f"/api/generated/{gd['id']}/download"
-        gen_by_msg.setdefault(gd["message_id"], []).append(gd)
+        gen_by_msg.setdefault(g["message_id"], []).append(serialize_artifact_row(g))
 
     all_docs = [serialize_doc_row(d) for d in doc_rows]
     docs_by_msg: Dict[str, List[Dict[str, Any]]] = {}
@@ -1478,6 +1573,12 @@ async def upload_conversation_files(
             doc_id = str(uuid.uuid4())
             now = utc_now()
             preview = processed.full_text[:1800]
+            # Persist original uploaded bytes securely under UUID name for high-fidelity previewing
+            stored_rel = f"{doc_id}{processed.extension}"
+            try:
+                (UPLOADS_DIR / stored_rel).write_bytes(data)
+            except Exception:
+                stored_rel = ""
 
             # Only compute vector embeddings for larger multi-chunk text documents (>3 chunks).
             # Skipping images & tiny files avoids slow nomic-embed-text VRAM swaps on single-GPU Colab T4!
@@ -1499,8 +1600,8 @@ async def upload_conversation_files(
                     INSERT INTO documents (
                         id, conversation_id, filename, extension, mime_type, size_bytes,
                         file_kind, summary_label, metadata_json, preview_text, image_b64,
-                        ocr_used, warnings_json, total_tokens, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ocr_used, warnings_json, total_tokens, file_path, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         doc_id,
@@ -1517,6 +1618,7 @@ async def upload_conversation_files(
                         1 if processed.ocr_used else 0,
                         json.dumps(processed.warnings, ensure_ascii=False),
                         total_tokens,
+                        stored_rel,
                         now,
                     ),
                 )
@@ -1572,54 +1674,328 @@ def get_file_preview(doc_id: str) -> Dict[str, Any]:
     return {"document": doc}
 
 
+@app.get("/api/files/{doc_id}/raw", dependencies=[Depends(require_colab_key)])
+def get_raw_uploaded_file(doc_id: str):
+    try:
+        uuid.UUID(doc_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid file ID")
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT filename, extension, mime_type, file_path FROM documents WHERE id = ?", (doc_id,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+    rel = Path(row["file_path"] or f"{doc_id}{row['extension']}").name
+    target = (UPLOADS_DIR / rel).resolve()
+    if not str(target).startswith(str(UPLOADS_DIR.resolve())) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Original uploaded file is no longer cached on server")
+    return FileResponse(
+        path=target,
+        filename=row["filename"],
+        media_type=row["mime_type"] or "application/octet-stream",
+    )
+
+
 @app.delete("/api/files/{doc_id}", dependencies=[Depends(require_colab_key)])
 def delete_file(doc_id: str) -> Dict[str, Any]:
     with get_db() as conn:
+        row = conn.execute("SELECT extension, file_path FROM documents WHERE id = ?", (doc_id,)).fetchone()
         cur = conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Document not found")
+    if row:
+        rel = Path(row["file_path"] or f"{doc_id}{row['extension']}").name
+        try:
+            (UPLOADS_DIR / rel).unlink(missing_ok=True)
+        except Exception:
+            pass
     return {"deleted": True, "id": doc_id}
 
 
+_ARTIFACT_MIME_MAP: Dict[str, str] = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "csv": "text/csv; charset=utf-8",
+    "md": "text/markdown; charset=utf-8",
+    "txt": "text/plain; charset=utf-8",
+    "html": "text/html; charset=utf-8",
+    "json": "application/json; charset=utf-8",
+    "svg": "image/svg+xml",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+}
+
+
+@app.get("/api/skills")
+def api_list_skills() -> Dict[str, Any]:
+    return {"skills": list_skills()}
+
+
+@app.post("/api/skills/plan", dependencies=[Depends(require_colab_key)])
+def api_plan_skills(payload: SkillPlanRequest) -> Dict[str, Any]:
+    profile = extract_rule_profile(
+        payload.prompt,
+        has_uploaded_images=payload.has_uploaded_images,
+        has_uploaded_docs=payload.has_uploaded_docs,
+    )
+    active = activate_skills(
+        payload.prompt,
+        has_uploaded_docs=payload.has_uploaded_docs,
+        requested_formats=profile.requested_formats,
+    )
+    return {
+        "skills": [s.to_public_dict() for s in active],
+        "rule_profile": profile.to_dict(),
+    }
+
+
+def _persist_generated_artifact(
+    *,
+    file_id: str,
+    conversation_id: Optional[str],
+    message_id: str,
+    filename: str,
+    fmt: str,
+    size_bytes: int,
+    version: int,
+    parent_id: str,
+    skill_id: str,
+    rule_profile_type: str,
+    validation: Dict[str, Any],
+    spec: Dict[str, Any],
+) -> Dict[str, Any]:
+    now = utc_now()
+    if conversation_id:
+        with get_db() as conn:
+            exists = conn.execute(
+                "SELECT id FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if not exists:
+                conn.execute(
+                    """
+                    INSERT INTO conversations (id, title, model, preset_id, system_prompt, summary, summarized_until_rowid, created_at, updated_at)
+                    VALUES (?, 'New Chat', ?, 'general', ?, '', 0, ?, ?)
+                    """,
+                    (conversation_id, DEFAULT_MODEL, PRESET_MAP["general"]["system_prompt"], now, now),
+                )
+            conn.execute(
+                """
+                INSERT INTO generated_files (
+                    id, conversation_id, message_id, filename, format, size_bytes,
+                    version, parent_id, skill_id, rule_profile, validation_json, spec_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    file_id,
+                    conversation_id,
+                    message_id,
+                    filename,
+                    fmt,
+                    size_bytes,
+                    version,
+                    parent_id,
+                    skill_id,
+                    rule_profile_type,
+                    json.dumps(validation, ensure_ascii=False),
+                    json.dumps(spec, ensure_ascii=False)[:60000],
+                    now,
+                ),
+            )
+    return {
+        "id": file_id,
+        "filename": filename,
+        "format": fmt,
+        "size_bytes": size_bytes,
+        "version": version,
+        "parent_id": parent_id,
+        "skill_id": skill_id,
+        "rule_profile": rule_profile_type,
+        "validation": validation,
+        "spec": spec,
+        "download_url": f"/api/generated/{file_id}/download",
+        "preview_url": f"/api/generated/{file_id}/download?inline=1",
+    }
+
+
 @app.post("/api/documents/generate", dependencies=[Depends(require_colab_key)])
+@app.post("/api/artifacts/generate", dependencies=[Depends(require_colab_key)])
 def api_generate_document(payload: GenerateDocumentRequest) -> Dict[str, Any]:
     fmt = payload.format.lower().lstrip(".")
     if fmt not in SUPPORTED_OUTPUT_FORMATS:
         raise HTTPException(status_code=400, detail=f"Unsupported format: {fmt}")
 
+    profile = extract_rule_profile(payload.user_prompt) if payload.user_prompt else None
     spec = payload.model_dump(exclude_none=True)
+    if payload.chart and fmt == "svg":
+        spec = {**payload.chart, "format": "svg", "filename": payload.filename or payload.chart.get("title") or "chart"}
+    elif payload.diagram and fmt == "svg":
+        spec = {**payload.diagram, "format": "svg", "filename": payload.filename or payload.diagram.get("title") or "diagram"}
+
     try:
-        file_id, clean_name, out_fmt, size_bytes = generate_document_file(spec, GENERATED_DIR)
+        file_id, clean_name, out_fmt, size_bytes, validation, norm_spec = generate_validated_artifact(
+            spec, GENERATED_DIR, profile=profile
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Generation failed: {exc}") from exc
 
-    now = utc_now()
-    if payload.conversation_id:
-        with get_db() as conn:
-            exists = conn.execute(
-                "SELECT id FROM conversations WHERE id = ?", (payload.conversation_id,)
-            ).fetchone()
-            if exists:
-                conn.execute(
-                    """
-                    INSERT INTO generated_files (id, conversation_id, message_id, filename, format, size_bytes, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (file_id, payload.conversation_id, payload.message_id or "", clean_name, out_fmt, size_bytes, now),
-                )
+    record = _persist_generated_artifact(
+        file_id=file_id,
+        conversation_id=payload.conversation_id,
+        message_id=payload.message_id or "",
+        filename=clean_name,
+        fmt=out_fmt,
+        size_bytes=size_bytes,
+        version=payload.version or 1,
+        parent_id=payload.parent_id or "",
+        skill_id=payload.skill_id or "",
+        rule_profile_type=profile.profile_type if profile else "general_document",
+        validation=validation,
+        spec=norm_spec,
+    )
+    return {"file": record}
 
-    return {
-        "file": {
-            "id": file_id,
-            "filename": clean_name,
-            "format": out_fmt,
-            "size_bytes": size_bytes,
-            "download_url": f"/api/generated/{file_id}/download",
+
+@app.post("/api/artifacts/{file_id}/convert", dependencies=[Depends(require_colab_key)])
+def api_convert_artifact(file_id: str, payload: ArtifactConvertRequest) -> Dict[str, Any]:
+    try:
+        uuid.UUID(file_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid artifact ID")
+    target_fmt = payload.target_format.lower().lstrip(".")
+    if target_fmt not in SUPPORTED_OUTPUT_FORMATS:
+        raise HTTPException(status_code=400, detail=f"Unsupported target format: {target_fmt}")
+
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM generated_files WHERE id = ?", (file_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+
+    try:
+        base_spec = json.loads(row["spec_json"] or "{}")
+    except Exception:
+        base_spec = {}
+    if not base_spec:
+        # Fallback: extract text directly from existing binary artifact
+        src_path = GENERATED_DIR / f"{file_id}.{row['format']}"
+        if not src_path.is_file():
+            raise HTTPException(status_code=404, detail="Artifact binary missing")
+        extracted = process_uploaded_bytes(row["filename"], None, src_path.read_bytes())
+        base_spec = {
+            "title": Path(row["filename"]).stem,
+            "markdown": extracted.full_text,
         }
-    }
+
+    next_spec = dict(base_spec)
+    next_spec["format"] = target_fmt
+    next_spec["filename"] = Path(row["filename"]).stem
+
+    try:
+        new_id, clean_name, out_fmt, size_bytes, validation, norm_spec = generate_validated_artifact(
+            next_spec, GENERATED_DIR
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Conversion failed: {exc}") from exc
+
+    record = _persist_generated_artifact(
+        file_id=new_id,
+        conversation_id=row["conversation_id"],
+        message_id=row["message_id"] or "",
+        filename=clean_name,
+        fmt=out_fmt,
+        size_bytes=size_bytes,
+        version=int(row["version"] or 1) + 1,
+        parent_id="" if payload.replace else file_id,
+        skill_id="file-converter",
+        rule_profile_type=row["rule_profile"] or "general_document",
+        validation=validation,
+        spec=norm_spec,
+    )
+    if payload.replace:
+        try:
+            (GENERATED_DIR / f"{file_id}.{row['format']}").unlink(missing_ok=True)
+            with get_db() as conn:
+                conn.execute("DELETE FROM generated_files WHERE id = ?", (file_id,))
+        except Exception:
+            pass
+    return {"file": record}
 
 
-@app.get("/api/generated/{file_id}/download")
+@app.post("/api/artifacts/{file_id}/edit", dependencies=[Depends(require_colab_key)])
+def api_edit_artifact(file_id: str, payload: ArtifactEditRequest) -> Dict[str, Any]:
+    try:
+        uuid.UUID(file_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid artifact ID")
+
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM generated_files WHERE id = ?", (file_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+
+    try:
+        spec = json.loads(row["spec_json"] or "{}")
+    except Exception:
+        spec = {}
+    spec["format"] = row["format"]
+    spec.setdefault("filename", Path(row["filename"]).stem)
+
+    if payload.title is not None:
+        spec["title"] = payload.title
+    if payload.subtitle is not None:
+        spec["subtitle"] = payload.subtitle
+    if payload.style is not None:
+        merged_style = dict(spec.get("style") or {})
+        merged_style.update(payload.style)
+        spec["style"] = merged_style
+    if payload.sections is not None:
+        spec["sections"] = payload.sections
+    if payload.slides is not None:
+        spec["slides"] = payload.slides
+    if payload.sheets is not None:
+        spec["sheets"] = payload.sheets
+    if payload.markdown is not None:
+        spec["markdown"] = payload.markdown
+    if payload.content is not None:
+        spec["content"] = payload.content
+
+    profile = extract_rule_profile(payload.user_prompt) if payload.user_prompt else None
+    try:
+        new_id, clean_name, out_fmt, size_bytes, validation, norm_spec = generate_validated_artifact(
+            spec, GENERATED_DIR, profile=profile
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Edit failed: {exc}") from exc
+
+    record = _persist_generated_artifact(
+        file_id=new_id,
+        conversation_id=row["conversation_id"],
+        message_id=row["message_id"] or "",
+        filename=clean_name,
+        fmt=out_fmt,
+        size_bytes=size_bytes,
+        version=int(row["version"] or 1) + 1,
+        parent_id="" if payload.replace else file_id,
+        skill_id=row["skill_id"] or "",
+        rule_profile_type=profile.profile_type if profile else (row["rule_profile"] or "general_document"),
+        validation=validation,
+        spec=norm_spec,
+    )
+    if payload.replace:
+        try:
+            (GENERATED_DIR / f"{file_id}.{row['format']}").unlink(missing_ok=True)
+            with get_db() as conn:
+                conn.execute("DELETE FROM generated_files WHERE id = ?", (file_id,))
+        except Exception:
+            pass
+    return {"file": record}
+
+
+@app.get("/api/generated/{file_id}/download", dependencies=[Depends(require_colab_key)])
 def download_generated_file(file_id: str, inline: bool = False):
     # Strict UUID validation prevents any path traversal
     try:
@@ -1652,14 +2028,14 @@ def download_generated_file(file_id: str, inline: bool = False):
     if not target_path:
         raise HTTPException(status_code=404, detail="Generated file not found")
 
-    if inline and fmt in ("png", "jpg", "jpeg", "webp"):
-        media = "image/jpeg" if fmt in ("jpg", "jpeg") else f"image/{fmt}"
+    media = _ARTIFACT_MIME_MAP.get((fmt or "").lower(), "application/octet-stream")
+    if inline:
         return FileResponse(path=target_path, media_type=media)
 
     return FileResponse(
         path=target_path,
         filename=download_name or target_path.name,
-        media_type="application/octet-stream",
+        media_type=media,
     )
 
 
@@ -2054,7 +2430,27 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
                     ocr_parts.append(f"### Extracted Image {idx_img} Text (OCR)\n{ocr_txt}")
             if ocr_parts:
                 doc_context_text = (doc_context_text + "\n\n" if doc_context_text else "") + "\n\n".join(ocr_parts)
-    requested_file_fmt = detect_requested_output_format(latest_user_text)
+    # Model-Independent Skills Registry & Strict Document Rules Engine
+    with get_db() as conn:
+        prior_gen_rows = conn.execute(
+            "SELECT id, filename, format, version, spec_json FROM generated_files WHERE conversation_id = ? ORDER BY created_at ASC",
+            (payload.conversation_id,),
+        ).fetchall()
+    existing_artifacts = [dict(r) for r in prior_gen_rows]
+
+    rule_profile = extract_rule_profile(
+        latest_user_text,
+        has_uploaded_images=bool(doc_images_b64),
+        has_uploaded_docs=bool(conv_docs),
+    )
+    active_skills = activate_skills(
+        latest_user_text,
+        has_uploaded_docs=bool(conv_docs),
+        requested_formats=rule_profile.requested_formats,
+        existing_artifacts=existing_artifacts,
+    )
+    requested_formats = rule_profile.requested_formats
+    requested_file_fmt = requested_formats[0] if requested_formats else detect_requested_output_format(latest_user_text)
     image_gen_prompt = None if (payload.document_ids or requested_file_fmt) else extract_image_prompt(latest_user_text)
 
     # Run callable agent tools (/web, /cve, /ip, /calc or automatic CVE/web lookup)
@@ -2083,6 +2479,11 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
                 "route": "image-gen" if image_gen_prompt else route_reason,
                 "recalled_memories": len(recalled_memories),
                 "tools": [] if image_gen_prompt else tool_trace,
+                "skills": [
+                    {"id": s.id, "name": s.name, "category": s.category}
+                    for s in active_skills
+                ],
+                "rule_profile": rule_profile.profile_type,
             },
         )
 
@@ -2243,7 +2644,19 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
         system_blocks: List[str] = []
         if (conv_dict.get("system_prompt") or "").strip():
             system_blocks.append(conv_dict["system_prompt"].strip())
-        system_blocks.append(DOC_GEN_SYSTEM_INSTRUCTIONS)
+        system_blocks.append(build_rules_prompt(rule_profile))
+        skills_prompt = build_skills_prompt_block(active_skills)
+        if skills_prompt:
+            system_blocks.append(skills_prompt)
+        if existing_artifacts and rule_profile.is_edit_request:
+            latest_art = existing_artifacts[-1]
+            latest_spec_str = str(latest_art.get("spec_json") or "")[:6000]
+            if latest_spec_str:
+                system_blocks.append(
+                    f"[Existing Artifact Context for Editing: {latest_art['filename']} (v{latest_art.get('version', 1)})]\n"
+                    f"{latest_spec_str}\n"
+                    "Apply the user's requested edits cleanly while preserving untouched sections."
+                )
         if doc_context_text:
             system_blocks.append(doc_context_text)
         for cid in payload.context_ids:
@@ -2258,13 +2671,6 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
         if summary_text:
             system_blocks.append(
                 "[Earlier Conversation Summary — Compacted to save context window]\n" + summary_text
-            )
-        if requested_file_fmt:
-            system_blocks.append(
-                f"[ACTIVE FILE OUTPUT REQUEST: .{requested_file_fmt.upper()}]\n"
-                f"The user specifically requested a downloadable `.{requested_file_fmt}` file. "
-                f"Include a valid ```from-doc JSON block with \"format\": \"{requested_file_fmt}\" containing complete, "
-                "well-structured headings, bullet points, slides, or tables ready for professional rendering."
             )
         if effort == "max":
             system_blocks.append(
@@ -2432,42 +2838,62 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
                     {"assistant_message_id": assistant_msg_id, "content": final_content},
                 )
 
-        # Parse & materialize any ```from-doc {...}``` blocks into real downloadable files
+        # Parse & materialize ALL ```from-doc, ```from-chart, and ```from-diagram blocks
+        # via the centralized, model-independent Document Rules & Validation Engine
         if final_content:
+            primary_skill_id = active_skills[0].id if active_skills else ""
             doc_specs = extract_doc_requests(final_content)
-            # Guaranteed fallback: if user asked for a downloadable format (PDF/DOCX/PPTX/XLSX/MD/TXT)
-            # and the model answered in plain Markdown without a valid from-doc block, auto-generate it!
-            if not doc_specs and requested_file_fmt:
-                doc_specs = [
-                    {
-                        "format": requested_file_fmt,
-                        "filename": conv_dict.get("title") or "from_document",
-                        "title": conv_dict.get("title") or "Document",
-                        "subtitle": "Generated by FROM",
-                        "markdown": final_content,
-                    }
-                ]
-            for spec in doc_specs:
-                try:
-                    fid, fname, out_fmt, fsize = generate_document_file(spec, GENERATED_DIR)
-                    now_gen = utc_now()
-                    with get_db() as conn:
-                        conn.execute(
-                            """
-                            INSERT INTO generated_files (id, conversation_id, message_id, filename, format, size_bytes, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (fid, payload.conversation_id, assistant_msg_id, fname, out_fmt, fsize, now_gen),
-                        )
-                    generated_records.append(
+            chart_specs = extract_chart_requests(final_content)
+            diagram_specs = extract_diagram_requests(final_content)
+
+            # Respect Missing Evidence Gate: never auto-synthesize a fake file if mandatory evidence was missing
+            if not doc_specs and requested_formats and not rule_profile.missing_evidence_items:
+                for fmt_req in requested_formats:
+                    doc_specs.append(
                         {
-                            "id": fid,
-                            "filename": fname,
-                            "format": out_fmt,
-                            "size_bytes": fsize,
-                            "download_url": f"/api/generated/{fid}/download",
+                            "format": fmt_req,
+                            "filename": conv_dict.get("title") or "from_document",
+                            "title": conv_dict.get("title") or "Document",
+                            "subtitle": "Generated by FROM",
+                            "markdown": final_content,
                         }
                     )
+
+            all_artifact_specs: List[tuple[Dict[str, Any], str]] = [
+                (sp, primary_skill_id) for sp in doc_specs
+            ]
+            for ch in chart_specs:
+                all_artifact_specs.append(
+                    ({**ch, "format": "svg", "filename": ch.get("filename") or ch.get("title") or "chart"}, "chart-graph-generator")
+                )
+            for dg in diagram_specs:
+                all_artifact_specs.append(
+                    ({**dg, "format": "svg", "filename": dg.get("filename") or dg.get("title") or "diagram"}, "diagram-flowchart-generator")
+                )
+
+            parent_art = existing_artifacts[-1] if (existing_artifacts and rule_profile.is_edit_request) else None
+            for spec, sk_id in all_artifact_specs:
+                try:
+                    fid, fname, out_fmt, fsize, validation, norm_spec = generate_validated_artifact(
+                        spec, GENERATED_DIR, profile=rule_profile
+                    )
+                    next_ver = (int(parent_art.get("version") or 1) + 1) if (parent_art and parent_art.get("format") == out_fmt) else 1
+                    parent_id = str(parent_art["id"]) if (parent_art and parent_art.get("format") == out_fmt and rule_profile.preserve_original_on_edit) else ""
+                    rec = _persist_generated_artifact(
+                        file_id=fid,
+                        conversation_id=payload.conversation_id,
+                        message_id=assistant_msg_id,
+                        filename=fname,
+                        fmt=out_fmt,
+                        size_bytes=fsize,
+                        version=next_ver,
+                        parent_id=parent_id,
+                        skill_id=sk_id,
+                        rule_profile_type=rule_profile.profile_type,
+                        validation=validation,
+                        spec=norm_spec,
+                    )
+                    generated_records.append(rec)
                 except Exception:
                     continue
             if generated_records:

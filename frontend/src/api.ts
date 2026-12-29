@@ -250,12 +250,48 @@ export const api = {
     format: string;
     filename?: string;
     title?: string;
+    subtitle?: string;
     markdown?: string;
+    content?: string;
+    style?: Record<string, unknown>;
+    sections?: Array<Record<string, unknown>>;
+    slides?: Array<Record<string, unknown>>;
+    sheets?: Array<Record<string, unknown>>;
+    skill_id?: string;
+    parent_id?: string;
+    version?: number;
+    user_prompt?: string;
   }) =>
-    jsonFetch<{ file: GeneratedFileItem }>('/api/documents/generate', {
+    jsonFetch<{ file: GeneratedFileItem }>('/api/artifacts/generate', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  convertArtifact: (fileId: string, targetFormat: string, replace = false) =>
+    jsonFetch<{ file: GeneratedFileItem }>(`/api/artifacts/${fileId}/convert`, {
+      method: 'POST',
+      body: JSON.stringify({ target_format: targetFormat, replace }),
+    }),
+  editArtifact: (
+    fileId: string,
+    payload: {
+      title?: string;
+      subtitle?: string;
+      style?: Record<string, unknown>;
+      sections?: Array<Record<string, unknown>>;
+      slides?: Array<Record<string, unknown>>;
+      sheets?: Array<Record<string, unknown>>;
+      markdown?: string;
+      content?: string;
+      replace?: boolean;
+      user_prompt?: string;
+    }
+  ) =>
+    jsonFetch<{ file: GeneratedFileItem }>(`/api/artifacts/${fileId}/edit`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listSkills: () =>
+    jsonFetch<{ skills: Array<{ id: string; name: string; category: string; description: string }> }>('/api/skills'),
   runSandbox: (code: string) =>
     jsonFetch<SandboxResult>('/api/sandbox/run', {
       method: 'POST',
@@ -326,6 +362,8 @@ export interface StreamHandlers {
     route?: string;
     recalled_memories?: number;
     tools?: Array<{ tool: string; query: string; ok: boolean; count?: number }>;
+    skills?: Array<{ id: string; name: string; category: string }>;
+    rule_profile?: string;
   }) => void;
   onRefined?: (data: { assistant_message_id: string; content: string }) => void;
   onCompacted?: (data: {
@@ -435,6 +473,15 @@ export async function streamOpenRouterEdge(
     user_message_id?: string;
     assistant_message_id?: string;
     title?: string | null;
+    has_uploaded_docs?: boolean;
+    has_uploaded_images?: boolean;
+    latest_artifact?: {
+      id?: string;
+      filename?: string;
+      format?: string;
+      version?: number;
+      spec?: Record<string, unknown> | null;
+    } | null;
   },
   handlers: StreamHandlers,
   signal: AbortSignal

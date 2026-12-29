@@ -1,3 +1,6 @@
+import { activateSkillsForPrompt, buildSkillsPromptBlock } from '../src/skills/registry';
+import { buildDocumentRulesPrompt, extractRuleProfile } from '../src/skills/documentRules';
+
 declare const process: { env: Record<string, string | undefined> };
 
 export const config = {
@@ -18,6 +21,15 @@ interface RequestBody {
   assistant_message_id?: string;
   user_message_id?: string;
   title?: string | null;
+  has_uploaded_docs?: boolean;
+  has_uploaded_images?: boolean;
+  latest_artifact?: {
+    id?: string;
+    filename?: string;
+    format?: string;
+    version?: number;
+    spec?: Record<string, unknown>;
+  } | null;
 }
 
 function sseEvent(event: string, data: Record<string, unknown>): string {
@@ -176,12 +188,35 @@ export default async function handler(req: Request): Promise<Response> {
       ? Math.min(2, Math.max(0, body.temperature))
       : 0.6;
   body.temperature = clampedTemp;
-  const systemPrompt =
+  const latestUserMsg = [...inputMsgs].reverse().find(m => m.role === 'user')?.content || '';
+  const ruleProfile = extractRuleProfile(latestUserMsg, {
+    hasUploadedDocs: Boolean(body.has_uploaded_docs),
+    hasUploadedImages: Boolean(body.has_uploaded_images),
+  });
+  const activeSkills = activateSkillsForPrompt(latestUserMsg, {
+    hasUploadedDocs: Boolean(body.has_uploaded_docs),
+    requestedFormats: ruleProfile.requested_formats,
+    latestArtifactFormat: body.latest_artifact?.format,
+  });
+
+  const baseSystemPrompt =
     'You are FROM, a helpful, clear, and concise AI assistant. Format responses cleanly using Markdown and include runnable code examples when helpful.';
+  const sysParts = [baseSystemPrompt, buildDocumentRulesPrompt(ruleProfile)];
+  const skillsBlock = buildSkillsPromptBlock(activeSkills);
+  if (skillsBlock) sysParts.push(skillsBlock);
+  if (body.latest_artifact?.spec && ruleProfile.is_edit_request) {
+    sysParts.push(
+      `[Existing Artifact Context for Editing: ${body.latest_artifact.filename || 'document'} (v${body.latest_artifact.version || 1})]\n` +
+        JSON.stringify(body.latest_artifact.spec).slice(0, 6000) +
+        '\nApply the user edits cleanly while preserving untouched sections.'
+    );
+  }
+  const combinedSystemPrompt = sysParts.join('\n\n');
+
   const messages: ChatMsg[] =
     inputMsgs.length > 0 && inputMsgs[0].role === 'system'
-      ? inputMsgs
-      : [{ role: 'system', content: systemPrompt }, ...inputMsgs];
+      ? [{ role: 'system', content: `${inputMsgs[0].content}\n\n${combinedSystemPrompt}` }, ...inputMsgs.slice(1)]
+      : [{ role: 'system', content: combinedSystemPrompt }, ...inputMsgs];
 
   const assistantMsgId = body.assistant_message_id || crypto.randomUUID();
   const startedAt = Date.now();
@@ -201,6 +236,8 @@ export default async function handler(req: Request): Promise<Response> {
         model: `or:${rawModel}`,
         effort: body.effort || '',
         tools: [],
+        skills: activeSkills.map(s => ({ id: s.id, name: s.name, category: s.category })),
+        rule_profile: ruleProfile.profile_type,
       });
 
       try {

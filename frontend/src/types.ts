@@ -92,6 +92,7 @@ export interface UploadedDocument {
   warnings: string[];
   total_tokens: number;
   created_at: string;
+  raw_url?: string;
   chunks?: Array<{
     chunk_index: number;
     location: string;
@@ -100,12 +101,34 @@ export interface UploadedDocument {
   }>;
 }
 
+export interface ArtifactValidationReport {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  repairs: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface ActiveSkillBadge {
+  id: string;
+  name: string;
+  category: string;
+}
+
 export interface GeneratedFileItem {
   id: string;
   filename: string;
   format: string;
   size_bytes: number;
   download_url: string;
+  preview_url?: string;
+  version?: number;
+  parent_id?: string;
+  skill_id?: string;
+  rule_profile?: string;
+  validation?: ArtifactValidationReport;
+  spec?: Record<string, unknown> | null;
+  storage?: 'server' | 'local';
 }
 
 export interface ChatMessage {
@@ -121,6 +144,8 @@ export interface ChatMessage {
   documents?: UploadedDocument[];
   generated_files?: GeneratedFileItem[];
   tools_used?: Array<{ tool: string; query: string; ok: boolean; count?: number }>;
+  skills_used?: ActiveSkillBadge[];
+  rule_profile?: string;
   streaming?: boolean;
   thinkingDone?: boolean;
   error?: string;

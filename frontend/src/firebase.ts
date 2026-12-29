@@ -132,7 +132,24 @@ function sanitizeMessageForFirestore(m: ChatMessage): ChatMessage {
     metrics: m.metrics || {},
     rating: m.rating || 0,
     created_at: m.created_at || new Date().toISOString(),
-    generated_files: m.generated_files || [],
+    generated_files: (m.generated_files || []).map(gf => ({
+      id: gf.id,
+      filename: gf.filename,
+      format: gf.format,
+      size_bytes: gf.size_bytes,
+      download_url: gf.download_url,
+      preview_url: gf.preview_url || '',
+      version: gf.version || 1,
+      parent_id: gf.parent_id || '',
+      skill_id: gf.skill_id || '',
+      rule_profile: gf.rule_profile || '',
+      storage: gf.storage || 'server',
+      validation: gf.validation || undefined,
+      spec:
+        gf.spec && JSON.stringify(gf.spec).length <= 32000
+          ? gf.spec
+          : undefined,
+    })),
     documents: (m.documents || []).map(d => ({
       id: d.id,
       conversation_id: d.conversation_id,
@@ -148,9 +165,12 @@ function sanitizeMessageForFirestore(m: ChatMessage): ChatMessage {
       ocr_used: Boolean(d.ocr_used),
       warnings: d.warnings || [],
       total_tokens: d.total_tokens || 0,
+      raw_url: d.raw_url || '',
       created_at: d.created_at,
     })),
     tools_used: m.tools_used || [],
+    skills_used: m.skills_used || [],
+    rule_profile: m.rule_profile || '',
   });
 }
 

@@ -27,6 +27,10 @@ export default defineConfig({
           if (id.includes('react-dom') || id.includes('/react/') || id.includes('scheduler')) {
             return 'react-vendor';
           }
+          if (id.includes('pdfjs-dist')) return 'pdfjs';
+          if (id.includes('/xlsx/') || id.includes('\\xlsx\\')) return 'sheetjs';
+          if (id.includes('jspdf')) return 'jspdf';
+          if (id.includes('docx-preview') || id.includes('jszip')) return 'ooxml';
           if (id.includes('firebase/firestore') || id.includes('@firebase/firestore')) {
             return 'firebase-firestore';
           }

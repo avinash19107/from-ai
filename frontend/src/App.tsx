@@ -28,6 +28,15 @@ import PeekRating from './components/reactbits/PeekRating';
 import ThoughtLine from './components/reactbits/ThoughtLine';
 
 import { api, streamChat, streamOpenRouterEdge, type OpenRouterModelOption } from './api';
+import type { ActivePreviewTarget } from './components/artifacts/ArtifactPanel';
+import {
+  extractAllArtifactSpecs,
+  generateClientValidatedArtifact,
+  stripAllArtifactBlocks,
+  type ArtifactSpec,
+} from './skills/artifactGenerator';
+import { extractRuleProfile, type ArtifactFormat } from './skills/documentRules';
+import { fetchArtifactBytes, triggerAuthenticatedDownload } from './skills/artifactStore';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   createUserConversation,
@@ -47,12 +56,12 @@ import {
   isLocalHost,
   loadCloudSyncConfig,
   probeBackendHealth,
-  resolveApiUrl,
   setApiBase,
   type CloudSyncConfig,
   type RecoveryPhase,
 } from './colabMonitor';
 import type {
+  ActiveSkillBadge,
   AppSettings,
   ChatMessage,
   ConversationDetail,
@@ -66,6 +75,49 @@ const MarkdownView = lazy(() => import('./components/MarkdownView'));
 const SettingsModal = lazy(() =>
   import('./components/Modals').then(m => ({ default: m.SettingsModal }))
 );
+const ArtifactPanel = lazy(() => import('./components/artifacts/ArtifactPanel'));
+
+function AuthImage({
+  file,
+  onClick,
+}: {
+  file: GeneratedFileItem;
+  onClick: () => void;
+}) {
+  const [src, setSrc] = useState<string>('');
+  useEffect(() => {
+    let cancelled = false;
+    let url = '';
+    fetchArtifactBytes({
+      id: file.id,
+      downloadUrl: file.preview_url || `${file.download_url}?inline=1`,
+      storage: file.storage,
+    })
+      .then(b => {
+        if (cancelled) return;
+        url = URL.createObjectURL(b);
+        setSrc(url);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [file.id, file.download_url, file.preview_url, file.storage]);
+
+  if (!src) {
+    return (
+      <div className="generated-image-loading" onClick={onClick}>
+        Loading preview…
+      </div>
+    );
+  }
+  return (
+    <button type="button" className="generated-image-link" onClick={onClick} title="Open image preview">
+      <img src={src} alt={file.filename} loading="lazy" />
+    </button>
+  );
+}
 
 function isEmbeddingModel(name: string): boolean {
   return /(embed|bge-|e5-|minilm|rerank)/i.test(name);
@@ -315,6 +367,7 @@ export default function App() {
   const [uploadingState, setUploadingState] = useState<{ count: number; progress: number; names: string[] } | null>(null);
   const [draggingFiles, setDraggingFiles] = useState<boolean>(false);
   const [previewDoc, setPreviewDoc] = useState<UploadedDocument | null>(null);
+  const [activePreview, setActivePreview] = useState<ActivePreviewTarget | null>(null);
   const [exportMenuMsgId, setExportMenuMsgId] = useState<string | null>(null);
   const [exportingMsgId, setExportingMsgId] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
@@ -902,7 +955,38 @@ export default function App() {
     }
   };
 
+  const openGeneratedArtifactPreview = useCallback((item: GeneratedFileItem) => {
+    setActivePreview({
+      kind: 'generated',
+      id: item.id,
+      filename: item.filename,
+      format: item.format,
+      sizeBytes: item.size_bytes,
+      downloadUrl: item.preview_url || item.download_url,
+      storage: item.storage || (item.download_url.startsWith('local://') ? 'local' : 'server'),
+      version: item.version || 1,
+      skillId: item.skill_id,
+      validation: item.validation,
+      generated: item,
+    });
+  }, []);
+
   const handleOpenPreview = async (doc: UploadedDocument) => {
+    const ext = (doc.extension || '').replace(/^\./, '').toLowerCase();
+    const previewable = ['pdf', 'docx', 'pptx', 'xlsx', 'xls', 'csv', 'txt', 'md', 'html', 'htm', 'json', 'svg', 'png', 'jpg', 'jpeg', 'webp'];
+    if (previewable.includes(ext)) {
+      setActivePreview({
+        kind: 'uploaded',
+        id: doc.id,
+        filename: doc.filename,
+        format: ext,
+        sizeBytes: doc.size_bytes,
+        downloadUrl: doc.raw_url || `/api/files/${doc.id}/raw`,
+        storage: 'server',
+        uploaded: doc,
+      });
+      return;
+    }
     setPreviewDoc(doc);
     try {
       const full = await api.getFilePreview(doc.id);
@@ -912,38 +996,108 @@ export default function App() {
     }
   };
 
+  const handleDownloadGenerated = useCallback(
+    async (gf: GeneratedFileItem) => {
+      try {
+        await triggerAuthenticatedDownload({
+          id: gf.id,
+          filename: gf.filename,
+          downloadUrl: gf.download_url,
+          storage: gf.storage || (gf.download_url.startsWith('local://') ? 'local' : 'server'),
+        });
+        showToast(`Downloaded ${gf.filename}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Download failed');
+      }
+    },
+    [showToast]
+  );
+
+  const handleConvertArtifact = useCallback(
+    async (item: GeneratedFileItem, targetFmt: string) => {
+      try {
+        let converted: GeneratedFileItem;
+        if (item.storage !== 'local' && !item.download_url.startsWith('local://') && connected && colabUnlocked) {
+          const res = await api.convertArtifact(item.id, targetFmt, false);
+          converted = res.file;
+        } else {
+          const baseSpec = (item.spec || {
+            title: item.filename.replace(/\.[^.]+$/, ''),
+            subtitle: 'Converted by FROM',
+            markdown: `Converted from ${item.filename}`,
+          }) as unknown as ArtifactSpec;
+          converted = await generateClientValidatedArtifact({
+            rawSpec: { ...baseSpec, format: targetFmt as ArtifactFormat },
+            skillId: 'file-converter',
+            version: (item.version || 1) + 1,
+            parentId: item.id,
+          });
+        }
+        setActiveConv(prev => {
+          if (!prev) return prev;
+          const nextConv: ConversationDetail = {
+            ...prev,
+            updated_at: new Date().toISOString(),
+            messages: prev.messages.map(m =>
+              m.generated_files?.some(g => g.id === item.id)
+                ? { ...m, generated_files: [...(m.generated_files || []), converted] }
+                : m
+            ),
+          };
+          convCacheRef.current.set(nextConv.id, nextConv);
+          if (user) saveUserConversation(user.uid, nextConv).catch(() => {});
+          return nextConv;
+        });
+        openGeneratedArtifactPreview(converted);
+        showToast(`Converted to ${converted.filename} (original preserved)`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Conversion failed');
+      }
+    },
+    [colabUnlocked, connected, openGeneratedArtifactPreview, showToast, user]
+  );
+
   const handleExportMessageAsDoc = async (msg: ChatMessage, fmt: string) => {
     setExportMenuMsgId(null);
     setExportingMsgId(msg.id);
     try {
-      const res = await api.generateDocument({
-        conversation_id: activeConv?.id,
-        message_id: msg.id.startsWith('temp-') ? undefined : msg.id,
-        format: fmt,
-        title: activeConv?.title || 'FROM Document',
-        filename: (activeConv?.title || 'from_document').replace(/[^a-z0-9-_]+/gi, '_').toLowerCase(),
-        markdown: msg.content,
+      let fileRecord: GeneratedFileItem;
+      if (connected && colabUnlocked) {
+        const res = await api.generateDocument({
+          conversation_id: activeConv?.id,
+          message_id: msg.id.startsWith('temp-') ? undefined : msg.id,
+          format: fmt,
+          title: activeConv?.title || 'FROM Document',
+          filename: (activeConv?.title || 'from_document').replace(/[^a-z0-9-_]+/gi, '_').toLowerCase(),
+          markdown: msg.content,
+        });
+        fileRecord = res.file;
+      } else {
+        fileRecord = await generateClientValidatedArtifact({
+          rawSpec: {
+            format: fmt as ArtifactFormat,
+            title: activeConv?.title || 'FROM Document',
+            filename: (activeConv?.title || 'from_document').replace(/[^a-z0-9-_]+/gi, '_').toLowerCase(),
+            markdown: msg.content,
+          },
+        });
+      }
+      setActiveConv(prev => {
+        if (!prev) return prev;
+        const updated: ConversationDetail = {
+          ...prev,
+          messages: prev.messages.map(m =>
+            m.id === msg.id
+              ? { ...m, generated_files: [...(m.generated_files || []), fileRecord] }
+              : m
+          ),
+        };
+        convCacheRef.current.set(updated.id, updated);
+        if (user) saveUserConversation(user.uid, updated).catch(() => {});
+        return updated;
       });
-      setActiveConv(prev =>
-        prev
-          ? {
-              ...prev,
-              messages: prev.messages.map(m =>
-                m.id === msg.id
-                  ? { ...m, generated_files: [...(m.generated_files || []), res.file] }
-                  : m
-              ),
-            }
-          : prev
-      );
-      // Trigger direct browser download cleanly across browsers (supports remote Vercel backend)
-      const a = document.createElement('a');
-      a.href = resolveApiUrl(res.file.download_url);
-      a.download = res.file.filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      showToast(`Downloaded ${res.file.filename}`);
+      openGeneratedArtifactPreview(fileRecord);
+      await handleDownloadGenerated(fileRecord);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Export failed');
     } finally {
@@ -1149,6 +1303,15 @@ export default function App() {
     };
 
     const useEdgeProxy = isOpenRouterModel(activeModel) && openRouterViaEdge;
+    let streamedFullText = '';
+
+    // Find latest artifact in this conversation so edits preserve untouched sections & version cleanly
+    const priorArtifacts = (conv.messages || []).flatMap(m => m.generated_files || []);
+    const latestArtifact = priorArtifacts.length > 0 ? priorArtifacts[priorArtifacts.length - 1] : null;
+    const activeRuleProfile = extractRuleProfile(expandedMessage, {
+      hasUploadedDocs: Boolean(conv.documents?.length),
+      hasUploadedImages: Boolean(conv.documents?.some(d => d.file_kind === 'image')),
+    });
 
     const streamHandlers = {
       onMeta: (meta: {
@@ -1159,6 +1322,8 @@ export default function App() {
         model: string;
         effort: string;
         tools?: Array<{ tool: string; query: string; ok: boolean; count?: number }>;
+        skills?: ActiveSkillBadge[];
+        rule_profile?: string;
       }) => {
         realAsstId = meta.assistant_message_id;
         setActiveConv(prev => {
@@ -1175,7 +1340,13 @@ export default function App() {
             messages: prev.messages.map(m => {
               if (m.id === tempUserId && meta.user_message_id) return { ...m, id: meta.user_message_id };
               if (m.id === tempAsstId) {
-                return { ...m, id: meta.assistant_message_id, tools_used: meta.tools || [] };
+                return {
+                  ...m,
+                  id: meta.assistant_message_id,
+                  tools_used: meta.tools || [],
+                  skills_used: meta.skills || [],
+                  rule_profile: meta.rule_profile || '',
+                };
               }
               return m;
             }),
@@ -1195,6 +1366,7 @@ export default function App() {
         scheduleStreamFlush();
       },
       onToken: (delta: string) => {
+        streamedFullText += delta;
         pendingContent += delta;
         scheduleStreamFlush();
       },
@@ -1219,7 +1391,10 @@ export default function App() {
             ),
           };
         });
-        showToast(`Generated ${data.files.map(f => f.filename).join(', ')}`);
+        if (data.files.length > 0) {
+          openGeneratedArtifactPreview(data.files[0]);
+          showToast(`Generated ${data.files.map(f => f.filename).join(', ')}`);
+        }
       },
       onRefined: (data: { assistant_message_id: string; content: string }) => {
         flushStreamBuffers();
@@ -1238,30 +1413,116 @@ export default function App() {
       onDone: (data: { assistant_message_id: string; metrics: ChatMessage['metrics'] }) => {
         flushStreamBuffers();
         if (!useEdgeProxy) setConnected(true);
-        setActiveConv(prev => {
-          if (!prev) return prev;
-          const autoTitle =
-            prev.title === 'New Chat' && displayUserContent
-              ? displayUserContent.trim().replace(/\s+/g, ' ').slice(0, 52)
-              : prev.title;
-          const nextConv: ConversationDetail = {
-            ...prev,
-            title: autoTitle,
-            updated_at: new Date().toISOString(),
-            messages: prev.messages.map(m =>
-              m.id === realAsstId
-                ? { ...m, streaming: false, thinkingDone: true, metrics: data.metrics || m.metrics }
-                : m
-            ),
-          };
-          convCacheRef.current.set(nextConv.id, nextConv);
-          if (user) {
-            saveUserConversation(user.uid, nextConv).catch(err =>
-              console.error('Firestore save failed:', err)
-            );
+        const finalizeConv = (extraFiles?: GeneratedFileItem[], cleanedContent?: string) => {
+          setActiveConv(prev => {
+            if (!prev) return prev;
+            const autoTitle =
+              prev.title === 'New Chat' && displayUserContent
+                ? displayUserContent.trim().replace(/\s+/g, ' ').slice(0, 52)
+                : prev.title;
+            const nextConv: ConversationDetail = {
+              ...prev,
+              title: autoTitle,
+              updated_at: new Date().toISOString(),
+              messages: prev.messages.map(m =>
+                m.id === realAsstId
+                  ? {
+                      ...m,
+                      content: cleanedContent || m.content,
+                      generated_files: extraFiles?.length
+                        ? [...(m.generated_files || []), ...extraFiles]
+                        : m.generated_files,
+                      streaming: false,
+                      thinkingDone: true,
+                      metrics: data.metrics || m.metrics,
+                    }
+                  : m
+              ),
+            };
+            convCacheRef.current.set(nextConv.id, nextConv);
+            if (user) {
+              saveUserConversation(user.uid, nextConv).catch(err =>
+                console.error('Firestore save failed:', err)
+              );
+            }
+            return nextConv;
+          });
+        };
+
+        // Unified Model-Independent Artifact Pipeline for OpenRouter Cloud Models (GLM 5.3, Nemotron 3 Ultra, etc.)
+        if (useEdgeProxy && streamedFullText) {
+          const fallbackTitle =
+            conv.title !== 'New Chat'
+              ? conv.title
+              : displayUserContent.trim().replace(/\s+/g, ' ').slice(0, 48) || 'Document';
+          const extracted = extractAllArtifactSpecs(
+            streamedFullText,
+            expandedMessage,
+            fallbackTitle,
+            activeRuleProfile
+          );
+          if (extracted.length > 0) {
+            Promise.all(
+              extracted.map(async ({ spec, skillId }) => {
+                const isEditSameFmt = Boolean(
+                  latestArtifact && activeRuleProfile.is_edit_request && latestArtifact.format === spec.format
+                );
+                const nextVersion = isEditSameFmt ? (latestArtifact?.version || 1) + 1 : 1;
+                const parentId =
+                  isEditSameFmt && activeRuleProfile.preserve_original_on_edit ? latestArtifact?.id || '' : '';
+
+                // Use backend materializer if online & unlocked; otherwise generate real binary locally in browser!
+                if (connected && colabUnlocked) {
+                  try {
+                    const res = await api.generateDocument({
+                      conversation_id: conv.id,
+                      message_id: realAsstId,
+                      format: spec.format,
+                      filename: spec.filename,
+                      title: spec.title,
+                      subtitle: spec.subtitle,
+                      markdown: spec.markdown,
+                      content: spec.content,
+                      style: spec.style as Record<string, unknown> | undefined,
+                      sections: spec.sections as Array<Record<string, unknown>> | undefined,
+                      slides: spec.slides as Array<Record<string, unknown>> | undefined,
+                      sheets: spec.sheets as Array<Record<string, unknown>> | undefined,
+                      skill_id: skillId,
+                      parent_id: parentId,
+                      version: nextVersion,
+                      user_prompt: expandedMessage,
+                    });
+                    return res.file;
+                  } catch {
+                    /* fall back seamlessly to client binary generator */
+                  }
+                }
+                return generateClientValidatedArtifact({
+                  rawSpec: spec,
+                  skillId,
+                  userPrompt: expandedMessage,
+                  version: nextVersion,
+                  parentId,
+                });
+              })
+            )
+              .then(files => {
+                const cleaned = stripAllArtifactBlocks(streamedFullText);
+                finalizeConv(files, cleaned || streamedFullText);
+                if (files.length > 0) {
+                  openGeneratedArtifactPreview(files[0]);
+                  showToast(`Generated ${files.map(f => f.filename).join(', ')}`);
+                }
+              })
+              .catch(err => {
+                console.error('Artifact generation error:', err);
+                finalizeConv();
+              });
+            return;
           }
-          return nextConv;
-        });
+        }
+
+        finalizeConv();
       },
       onError: (errMsg: string) => {
         flushStreamBuffers();
@@ -1300,6 +1561,17 @@ export default function App() {
             user_message_id: tempUserId,
             assistant_message_id: tempAsstId,
             title: edgeTitle,
+            has_uploaded_docs: Boolean(conv.documents?.length),
+            has_uploaded_images: Boolean(conv.documents?.some(d => d.file_kind === 'image')),
+            latest_artifact: latestArtifact
+              ? {
+                  id: latestArtifact.id,
+                  filename: latestArtifact.filename,
+                  format: latestArtifact.format,
+                  version: latestArtifact.version || 1,
+                  spec: latestArtifact.spec || null,
+                }
+              : null,
           },
           streamHandlers,
           controller.signal
@@ -1602,7 +1874,7 @@ export default function App() {
   }
 
   return (
-    <div className="studio-shell">
+    <div className={`studio-shell${activePreview ? ' studio-shell--artifact-open' : ''}`}>
       {/* Universal file picker */}
       <input
         ref={fileInputRef}
@@ -1983,10 +2255,16 @@ export default function App() {
                             </div>
                           ) : null}
 
-                          {/* Subtle Tool Execution Badges (Web Search, CVE, IP, Calc) */}
-                          {msg.tools_used && msg.tools_used.length > 0 ? (
+                          {/* Subtle Skill & Tool Execution Badges */}
+                          {(msg.tools_used && msg.tools_used.length > 0) ||
+                          (msg.skills_used && msg.skills_used.length > 0) ? (
                             <div className="tool-trace-row">
-                              {msg.tools_used.map((t, i) => (
+                              {(msg.skills_used || []).map(sk => (
+                                <span key={sk.id} className="tool-trace-pill tool-trace-pill--skill">
+                                  {sk.name}
+                                </span>
+                              ))}
+                              {(msg.tools_used || []).map((t, i) => (
                                 <span key={`${t.tool}-${i}`} className="tool-trace-pill">
                                   {t.tool.replace('_', ' ')}
                                   {t.count != null ? ` (${t.count})` : ''}
@@ -2002,48 +2280,83 @@ export default function App() {
                             </Suspense>
                           ) : null}
 
-                          {/* Generated Inline Images & Downloadable Document Cards */}
+                          {/* Generated Inline Images & Interactive Previewable Artifact Cards */}
                           {msg.generated_files && msg.generated_files.length > 0 ? (
                             <div className="generated-files-list">
                               {msg.generated_files.map(gf => {
                                 const isImg = ['png', 'jpg', 'jpeg', 'webp'].includes(gf.format.toLowerCase());
-                                const dlHref = resolveApiUrl(gf.download_url);
+                                const isActiveArt = activePreview?.id === gf.id;
                                 if (isImg) {
-                                  const inlineSrc = `${dlHref}${dlHref.includes('?') ? '&' : '?'}inline=1`;
                                   return (
                                     <div key={gf.id} className="generated-image-card">
-                                      <a href={inlineSrc} target="_blank" rel="noreferrer" className="generated-image-link">
-                                        <img src={inlineSrc} alt={gf.filename} loading="lazy" />
-                                      </a>
+                                      <AuthImage file={gf} onClick={() => openGeneratedArtifactPreview(gf)} />
                                       <div className="generated-image-bar">
                                         <span>
                                           {gf.filename} · {formatBytes(gf.size_bytes)}
                                         </span>
-                                        <a href={dlHref} download={gf.filename} className="generated-file-dl">
-                                          <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={2} />
-                                          <span>Download PNG</span>
-                                        </a>
+                                        <div className="artifact-card-btns">
+                                          <button
+                                            type="button"
+                                            className="generated-file-dl"
+                                            onClick={() => openGeneratedArtifactPreview(gf)}
+                                          >
+                                            <span>Preview</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="generated-file-dl"
+                                            onClick={() => handleDownloadGenerated(gf)}
+                                          >
+                                            <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={2} />
+                                            <span>Download</span>
+                                          </button>
+                                        </div>
                                       </div>
                                     </div>
                                   );
                                 }
                                 return (
-                                  <a
+                                  <div
                                     key={gf.id}
-                                    href={dlHref}
-                                    download={gf.filename}
-                                    className="generated-file-card"
+                                    className={`generated-file-card${isActiveArt ? ' generated-file-card--active' : ''}`}
                                   >
-                                    <span className="file-ext-badge">{gf.format.toUpperCase()}</span>
-                                    <div className="generated-file-info">
-                                      <strong>{gf.filename}</strong>
-                                      <span>{formatBytes(gf.size_bytes)} · Ready to download</span>
+                                    <button
+                                      type="button"
+                                      className="generated-file-main"
+                                      onClick={() => openGeneratedArtifactPreview(gf)}
+                                      title="Click to preview artifact"
+                                    >
+                                      <span className="file-ext-badge">{gf.format.toUpperCase()}</span>
+                                      <div className="generated-file-info">
+                                        <strong>
+                                          {gf.filename}
+                                          {gf.version && gf.version > 1 ? ` · v${gf.version}` : ''}
+                                        </strong>
+                                        <span>
+                                          {formatBytes(gf.size_bytes)}
+                                          {gf.validation?.valid ? ' · Verified' : ''}
+                                          {' · Click to preview'}
+                                        </span>
+                                      </div>
+                                    </button>
+                                    <div className="artifact-card-btns">
+                                      <button
+                                        type="button"
+                                        className="generated-file-preview-btn"
+                                        onClick={() => openGeneratedArtifactPreview(gf)}
+                                      >
+                                        Preview
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="generated-file-dl"
+                                        onClick={() => handleDownloadGenerated(gf)}
+                                      >
+                                        <HugeiconsIcon icon={Download01Icon} size={15} strokeWidth={2} />
+                                        <span>Download</span>
+                                      </button>
                                     </div>
-                                    <span className="generated-file-dl">
-                                      <HugeiconsIcon icon={Download01Icon} size={15} strokeWidth={2} />
-                                      <span>Download</span>
-                                    </span>
-                                  </a>
+                                  </div>
                                 );
                               })}
                             </div>
@@ -2270,6 +2583,23 @@ export default function App() {
           </div>
         </footer>
       </main>
+
+      {/* Side-by-Side Universal Document & Artifact Preview Panel */}
+      {activePreview ? (
+        <Suspense fallback={<aside className="artifact-panel"><div className="viewer-state">Opening preview…</div></aside>}>
+          <ArtifactPanel
+            target={activePreview}
+            busy={busy}
+            onClose={() => setActivePreview(null)}
+            onConvert={handleConvertArtifact}
+            onRequestEdit={(item, instruction) => {
+              runStream({
+                rawText: `Edit the existing ${item.format.toUpperCase()} artifact "${item.filename}" (preserve original version and untouched sections): ${instruction}`,
+              });
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       {/* Lazy-loaded Settings Modal (only fetched when owner opens with Ctrl+Shift+,) */}
       {settingsOpen ? (
