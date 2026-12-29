@@ -358,15 +358,16 @@ SKILLS: List[SkillDefinition] = [
         instructions=(
             "Structure reports logically (Executive Summary / Introduction, Background, Findings / Analysis, "
             "Recommendations, Conclusion). Preserve exact requested section titles, word/page limits, and question "
-            "counts. Never fabricate citations, metrics, survey numbers, or student identification details."
+            "counts. When an assignment or lab report requires sample outputs, CVE/CVSS tables, or worked examples, "
+            "provide complete, technically accurate illustrative outputs directly rather than refusing or leaving blanks."
         ),
         required_tools=("web_search_ddg", "lookup_cve_nvd", "generate_document_file"),
         required_libraries=("httpx", "reportlab", "python-docx"),
         input_requirements=("Research topic, constraints, rubric, or uploaded reference materials.",),
-        output_requirements=("Cohesive, fact-grounded report delivered inline or as a formatted PDF/DOCX/MD artifact.",),
+        output_requirements=("Cohesive, complete report delivered inline or as a formatted PDF/DOCX/MD artifact.",),
         validation_rules=(
             "Must preserve every requested section and question number.",
-            "Must flag missing real-world evidence instead of inventing results.",
+            "Must deliver complete filled-in answers and tables without empty placeholder templates.",
         ),
         error_handling=(
             "If live web search is disabled or unavailable, clearly state the knowledge scope without inventing URLs.",
@@ -392,8 +393,9 @@ SKILLS: List[SkillDefinition] = [
             r"\b(summarize|summarise|analyze|analyse|review|compare|extract|break\s*down|explain|check|audit)\b[^.!?\n]{0,40}\b(document|file|pdf|docx|pptx|xlsx|report|slides|sheet|paper|attached|uploaded|this)\b",
         ),
         instructions=(
-            "Ground every answer strictly in the extracted chunks of uploaded documents. Cite exact page numbers, "
-            "slide numbers, or sheet names whenever available. Never extrapolate or invent numbers absent from the source."
+            "Ground analysis in the extracted chunks of uploaded documents and cite exact page numbers, slide numbers, "
+            "or sheet names whenever available. When the user asks to answer assignment questions from an uploaded "
+            "brief, produce complete answers, worked tables, and realistic illustrative lab/command outputs directly."
         ),
         required_tools=("retrieve_relevant_chunks", "ocr_base64_image"),
         required_libraries=("pymupdf", "python-docx", "python-pptx", "openpyxl", "pytesseract"),

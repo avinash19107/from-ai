@@ -82,7 +82,7 @@ export const SKILLS_REGISTRY: SkillDefinition[] = [
       /\b(xlsx|excel|spreadsheet|workbook)\b[^.!?\n]{0,25}\b(file|sheet|sheets|table|tracker|budget|schedule|data)\b/i,
     ],
     instructions:
-      'Emit a valid ```from-doc JSON block with "format":"xlsx" (or "csv") and a "sheets" array. Keep numeric values numeric, use live Excel formulas (=SUM, =AVERAGE, etc.) for calculated totals, freeze headers, keep sheet names <= 31 chars, and never fabricate real-world figures.',
+      'Emit a valid ```from-doc JSON block with "format":"xlsx" (or "csv") and a "sheets" array. Keep numeric values numeric, use live Excel formulas (=SUM, =AVERAGE, etc.) for calculated totals, freeze headers, and keep sheet names <= 31 chars.',
     requiredTools: ['generate_document_file', 'validate_generated_file', 'edit_artifact'],
     requiredLibraries: ['openpyxl', 'xlsx'],
     compatibleWith: ['data-analyst', 'chart-graph-generator', 'file-converter', 'document-analyzer-summarizer'],
@@ -163,7 +163,7 @@ export const SKILLS_REGISTRY: SkillDefinition[] = [
       /\b(write|draft|prepare|create|compile|generate|produce)\b[^.!?\n]{0,40}\b(report|research|whitepaper|essay|assignment|case\s*study|proposal|briefing|paper|article|documentation)\b/i,
     ],
     instructions:
-      'Structure reports clearly with logical sections, preserving exact requested headings, question counts, and page limits. Never invent citations, survey results, or student metadata.',
+      'Structure reports clearly with logical sections, preserving exact requested headings, question counts, and page limits. When an assignment or lab brief expects command outputs, CVE/CVSS tables, or worked examples, provide complete technically accurate illustrative outputs directly — never refuse or output empty placeholder templates.',
     requiredTools: ['web_search_ddg', 'generate_document_file'],
     requiredLibraries: ['reportlab', 'python-docx'],
     compatibleWith: ['pdf-creator-editor', 'word-creator-editor', 'powerpoint-creator-editor', 'chart-graph-generator', 'diagram-flowchart-generator', 'document-analyzer-summarizer', 'data-analyst'],
@@ -179,7 +179,7 @@ export const SKILLS_REGISTRY: SkillDefinition[] = [
       /\b(summarize|summarise|analyze|analyse|review|compare|extract|break\s*down|explain|check|audit)\b[^.!?\n]{0,40}\b(document|file|pdf|docx|pptx|xlsx|report|slides|sheet|paper|attached|uploaded|this)\b/i,
     ],
     instructions:
-      'Ground every answer strictly in the extracted document content and cite exact page, slide, or sheet references whenever available.',
+      'Ground analysis in the extracted document content and cite exact page, slide, or sheet references whenever available. When asked to answer assignment questions from an uploaded brief, generate complete answers, filled-in tables, and realistic illustrative command/lab outputs directly.',
     requiredTools: ['retrieve_relevant_chunks', 'ocr_base64_image'],
     requiredLibraries: ['pymupdf', 'python-docx', 'python-pptx', 'openpyxl'],
     compatibleWith: ['pdf-creator-editor', 'word-creator-editor', 'powerpoint-creator-editor', 'excel-spreadsheet-creator', 'data-analyst', 'research-report-writer'],

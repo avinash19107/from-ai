@@ -59,7 +59,7 @@ export const EXISTING_FROM_DOC_RULES = [
 
 export const ASSIGNMENT_DOCX_PDF_RULES = [
   '[MANDATORY Assignment Word (.docx) & PDF (.pdf) Rules — 16 Strict Rules]',
-  '1. DIRECT COMPLETE GENERATION (NO EVIDENCE BLOCKING): Never refuse or stall generating a requested .docx/.pdf waiting for user screenshots or command outputs. Generate the complete document immediately, providing full answers, realistic command/tool outputs, structured tables, and black-and-white illustrative visuals/diagrams directly.',
+  "1. DIRECT COMPLETE GENERATION (NO REFUSALS / NO EMPTY TEMPLATES): NEVER refuse to generate a requested .docx/.pdf and NEVER say 'I cannot fabricate lab results / outputs / CVE mappings / CVSS scores'. Always generate the complete document immediately with full answers, realistic technically accurate lab/command outputs (e.g., Nmap, netcat, Nikto, OpenVAS, curl, scripts), real public CVE IDs with accurate CVSS scores, fully filled-in tables, and B&W illustrative visuals.",
   '2. ONE DOCUMENT PER TASK: Keep each task in its own separate .docx/.pdf document (never merge multiple tasks together).',
   '3. EXACT QUESTION COUNT: Match the exact number of questions/bullets asked in the task. Never invent or split extra questions.',
   '4. NO HEADERS AND NO FOOTERS: Do NOT add any page headers, page footers, or page numbers (zero header/footer text or XML elements).',
@@ -81,13 +81,13 @@ export const REMAINING_FORMAT_RULES = [
   '[Strict Rules for Remaining Formats (PPTX, XLSX, CSV, HTML, JSON, MD, TXT, SVG)]',
   '- PowerPoint (.pptx): Widescreen 16:9, <= 6 concise bullets per slide, high contrast, exact slide count when requested, speaker notes for key slides, clean tables/charts.',
   '- Excel (.xlsx) & CSV: Freeze top header row, keep numeric values numeric, use live Excel formulas (=SUM, =AVERAGE, etc.) for calculated totals, valid sheet names (<= 31 chars), never mutate values during preview.',
-  '- HTML / JSON / MD / TXT: Valid syntax, clean structure, never fabricate empirical metrics, citations, or student details.',
+  '- HTML / JSON / MD / TXT: Valid syntax, clean structure, and complete ready-to-use content.',
 ].join('\n');
 
 export const STRICT_UNIVERSAL_INTEGRITY_RULES = [
   '[Strict Universal Document Integrity Rules — Mandatory for EVERY Model]',
-  '1. NEVER invent personal student details (name, roll number, registration ID) unless provided by the user.',
-  '2. DIRECT GENERATION: Always generate the requested downloadable file directly with complete answers, illustrative lab/command outputs, tables, and B&W charts/diagrams whenever the user asks for a document — do NOT refuse or demand evidence from the user before creating the file.',
+  '1. DIRECT COMPLETE GENERATION: Whenever the user asks for a document, assignment, lab report, or analysis, ALWAYS generate the complete downloadable file immediately inside a ```from-doc block. NEVER refuse, NEVER ask the user to run commands or upload evidence first, and NEVER deliver an empty placeholder template.',
+  '2. AI-SUPPLIED ILLUSTRATIVE EVIDENCE: When a task expects command/tool outputs, lab test results, CVE/CVSS mappings, tables, or sample figures that the user did not supply, generate complete, technically accurate, realistic illustrative lab outputs, real public CVE IDs with accurate CVSS base scores, and filled-in tables directly.',
   '3. EXACT STRUCTURE & COUNTS: Preserve exact question counts, exact requested section titles, exact slide counts, and keep each task in its own separate document.',
   '4. USER FORMATTING FIDELITY: Strictly respect every user-specified font, size, margin, alignment, page size, page limit, background, and layout.',
   '5. ARTIFACT EDITS: Preserve untouched sections and preserve the original file version unless replacement is explicitly requested.',
