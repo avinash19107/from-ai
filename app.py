@@ -2712,7 +2712,7 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
         if force_json_output:
             ollama_body["format"] = "json"
 
-        timeout = httpx.Timeout(connect=20.0, read=None, write=30.0, pool=20.0)
+        timeout = httpx.Timeout(connect=20.0, read=130.0, write=30.0, pool=20.0)
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
         async def pump_ollama() -> None:
@@ -2750,6 +2750,8 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
                 await queue.put(("eof", None))
 
         pump_task = asyncio.create_task(pump_ollama())
+        last_chunk_at = time.perf_counter()
+        MAX_IDLE_STREAM_SEC = 120.0
         try:
             while True:
                 if await request.is_disconnected():
@@ -2757,9 +2759,17 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
                 try:
                     kind, item = await asyncio.wait_for(queue.get(), timeout=6.0)
                 except asyncio.TimeoutError:
+                    if time.perf_counter() - last_chunk_at >= MAX_IDLE_STREAM_SEC:
+                        yield sse_event(
+                            "error",
+                            {"error": "Model stalled for over 2 minutes without output. Please try again."},
+                        )
+                        return
                     # Send SSE heartbeat comment so proxies (localhost.run / Cloudflare) never drop idle streams
                     yield ": keepalive\n\n"
                     continue
+
+                last_chunk_at = time.perf_counter()
 
                 if kind == "eof":
                     break

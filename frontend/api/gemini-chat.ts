@@ -313,40 +313,91 @@ export default async function handler(req: Request): Promise<Response> {
             : effortLower === 'medium'
               ? 1024
               : effortLower === 'max' || effortLower === 'extra'
-                ? 8192
+                ? 4096
                 : 2048;
 
+        const FIRST_TOKEN_TIMEOUT_MS = 35_000;
+        const CHUNK_STALL_TIMEOUT_MS = 45_000;
+
+        const readWithTimeout = async (
+          reader: ReadableStreamDefaultReader<Uint8Array>,
+          ms: number
+        ): Promise<ReadableStreamReadResult<Uint8Array> | 'TIMEOUT'> => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await Promise.race([
+              reader.read(),
+              new Promise<'TIMEOUT'>(resolve => {
+                timer = setTimeout(() => resolve('TIMEOUT'), ms);
+              }),
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        };
+
         const runGeminiPass = async (
-          targetModel: string
-        ): Promise<{ ok: boolean; emittedAny: boolean; error?: string; evalCount: number }> => {
+          targetModel: string,
+          overrideBudget?: number
+        ): Promise<{ ok: boolean; emittedAny: boolean; emittedContent: boolean; error?: string; evalCount: number }> => {
           const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
             targetModel
           )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
 
+          const budget = overrideBudget !== undefined ? overrideBudget : thinkingBudget;
           const genConfig: Record<string, unknown> = {
             temperature: clampedTemp,
+            maxOutputTokens: 8192,
           };
           if (/^gemini-(2\.5|3)/i.test(targetModel)) {
             genConfig.thinkingConfig = {
-              includeThoughts: thinkingBudget > 0,
-              ...(targetModel.includes('-pro') && thinkingBudget === 0
+              includeThoughts: budget > 0,
+              ...(targetModel.includes('-pro') && budget === 0
                 ? {}
-                : { thinkingBudget }),
+                : { thinkingBudget: budget }),
             };
           }
 
-          const upstream = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: sysParts.join('\n\n') }] },
-              contents,
-              generationConfig: genConfig,
-            }),
-            signal: req.signal,
-          });
+          const passAbort = new AbortController();
+          const onClientAbort = () => passAbort.abort();
+          req.signal.addEventListener('abort', onClientAbort, { once: true });
+          const connectTimer = setTimeout(() => passAbort.abort(), FIRST_TOKEN_TIMEOUT_MS);
+
+          let upstream: Response;
+          try {
+            upstream = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                systemInstruction: { parts: [{ text: sysParts.join('\n\n') }] },
+                contents,
+                generationConfig: genConfig,
+              }),
+              signal: passAbort.signal,
+            });
+          } catch (err) {
+            clearTimeout(connectTimer);
+            req.signal.removeEventListener('abort', onClientAbort);
+            if (req.signal.aborted) {
+              return { ok: false, emittedAny: false, emittedContent: false, error: 'Request cancelled', evalCount: 0 };
+            }
+            const timedOut = (err as Error)?.name === 'AbortError';
+            return {
+              ok: false,
+              emittedAny: false,
+              emittedContent: false,
+              error: timedOut
+                ? `${targetModel} timed out waiting to respond`
+                : err instanceof Error
+                  ? err.message
+                  : 'Gemini connection failed',
+              evalCount: 0,
+            };
+          }
+          clearTimeout(connectTimer);
 
           if (!upstream.ok || !upstream.body) {
+            req.signal.removeEventListener('abort', onClientAbort);
             const rawErr = await upstream.text().catch(() => `HTTP ${upstream.status}`);
             let msg = `Gemini HTTP ${upstream.status}`;
             try {
@@ -355,60 +406,96 @@ export default async function handler(req: Request): Promise<Response> {
             } catch {
               if (rawErr) msg = rawErr.slice(0, 220);
             }
-            return { ok: false, emittedAny: false, error: msg, evalCount: 0 };
+            return { ok: false, emittedAny: false, emittedContent: false, error: msg, evalCount: 0 };
           }
 
           const reader = upstream.body.getReader();
           const decoder = new TextDecoder();
           let buffer = '';
           let emittedAny = false;
+          let emittedContent = false;
           let evalCount = 0;
 
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            let nl: number;
-            while ((nl = buffer.indexOf('\n')) !== -1) {
-              const line = buffer.slice(0, nl).trim();
-              buffer = buffer.slice(nl + 1);
-              if (!line || !line.startsWith('data:')) continue;
-              const jsonStr = line.slice(5).trim();
-              if (!jsonStr || jsonStr === '[DONE]') continue;
-              try {
-                const chunk = JSON.parse(jsonStr) as {
-                  candidates?: Array<{
-                    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-                  }>;
-                  usageMetadata?: { candidatesTokenCount?: number };
-                  error?: { message?: string };
+          try {
+            while (true) {
+              const readRes = await readWithTimeout(
+                reader,
+                emittedAny ? CHUNK_STALL_TIMEOUT_MS : FIRST_TOKEN_TIMEOUT_MS
+              );
+              if (readRes === 'TIMEOUT') {
+                passAbort.abort();
+                try {
+                  await reader.cancel();
+                } catch {
+                  /* ignore */
+                }
+                return {
+                  ok: false,
+                  emittedAny,
+                  emittedContent,
+                  error: emittedAny
+                    ? 'Gemini stopped responding mid-stream. Please try again.'
+                    : `${targetModel} timed out before first token`,
+                  evalCount,
                 };
-                if (chunk.error?.message) {
-                  return { ok: false, emittedAny, error: chunk.error.message, evalCount };
-                }
-                const parts = chunk.candidates?.[0]?.content?.parts || [];
-                for (const p of parts) {
-                  if (!p.text) continue;
-                  emittedAny = true;
-                  if (p.thought) {
-                    send('thinking', { delta: p.text });
-                  } else {
-                    send('token', { delta: p.text });
-                    evalCount += Math.max(1, Math.round(p.text.length / 4));
+              }
+              const { value, done } = readRes;
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              let nl: number;
+              while ((nl = buffer.indexOf('\n')) !== -1) {
+                const line = buffer.slice(0, nl).trim();
+                buffer = buffer.slice(nl + 1);
+                if (!line || !line.startsWith('data:')) continue;
+                const jsonStr = line.slice(5).trim();
+                if (!jsonStr || jsonStr === '[DONE]') continue;
+                try {
+                  const chunk = JSON.parse(jsonStr) as {
+                    candidates?: Array<{
+                      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+                    }>;
+                    usageMetadata?: { candidatesTokenCount?: number };
+                    error?: { message?: string };
+                  };
+                  if (chunk.error?.message) {
+                    return { ok: false, emittedAny, emittedContent, error: chunk.error.message, evalCount };
                   }
+                  const parts = chunk.candidates?.[0]?.content?.parts || [];
+                  for (const p of parts) {
+                    if (!p.text) continue;
+                    emittedAny = true;
+                    if (p.thought) {
+                      send('thinking', { delta: p.text });
+                    } else {
+                      emittedContent = true;
+                      send('token', { delta: p.text });
+                      evalCount += Math.max(1, Math.round(p.text.length / 4));
+                    }
+                  }
+                  if (chunk.usageMetadata?.candidatesTokenCount) {
+                    evalCount = chunk.usageMetadata.candidatesTokenCount;
+                  }
+                } catch {
+                  /* ignore partial JSON */
                 }
-                if (chunk.usageMetadata?.candidatesTokenCount) {
-                  evalCount = chunk.usageMetadata.candidatesTokenCount;
-                }
-              } catch {
-                /* ignore partial JSON */
               }
             }
+          } finally {
+            req.signal.removeEventListener('abort', onClientAbort);
           }
-          return { ok: true, emittedAny, evalCount };
+          if (!emittedContent) {
+            return {
+              ok: false,
+              emittedAny,
+              emittedContent: false,
+              error: `${targetModel} finished thinking without producing an answer`,
+              evalCount,
+            };
+          }
+          return { ok: true, emittedAny, emittedContent, evalCount };
         };
 
-        // Graceful fallback chain across latest Gemini 3.5 / 2.5 models if a tier hits quota or deprecation
+        // Graceful fallback chain across latest Gemini 3.5 / 2.5 models if a tier stalls, hits quota, or deprecates
         const candidates = Array.from(
           new Set([
             rawModel,
@@ -418,15 +505,16 @@ export default async function handler(req: Request): Promise<Response> {
           ])
         );
 
-        let result: { ok: boolean; emittedAny: boolean; error?: string; evalCount: number } = {
+        let result: { ok: boolean; emittedAny: boolean; emittedContent: boolean; error?: string; evalCount: number } = {
           ok: false,
           emittedAny: false,
+          emittedContent: false,
           error: 'Gemini request failed',
           evalCount: 0,
         };
         for (const cand of candidates) {
           result = await runGeminiPass(cand);
-          if (result.ok || result.emittedAny) break;
+          if (result.ok || result.emittedContent) break;
         }
 
         if (!result.ok) {

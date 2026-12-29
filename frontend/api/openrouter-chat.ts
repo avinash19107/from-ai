@@ -300,7 +300,34 @@ export default async function handler(req: Request): Promise<Response> {
           }
         };
 
-        const callUpstream = async (targetModel: string) =>
+        const effortLower = String(body.effort || '').toLowerCase();
+        const reasoningEffort =
+          effortLower === 'low' ? 'low' : effortLower === 'medium' ? 'medium' : 'high';
+        const reasoningMaxTokens =
+          effortLower === 'low' ? 512 : effortLower === 'medium' ? 1536 : 3072;
+
+        const FIRST_TOKEN_TIMEOUT_MS = 28_000;
+        const CHUNK_STALL_TIMEOUT_MS = 45_000;
+        const MAX_REASONING_CHARS = 18_000;
+
+        const readWithTimeout = async (
+          reader: ReadableStreamDefaultReader<Uint8Array>,
+          ms: number
+        ): Promise<ReadableStreamReadResult<Uint8Array> | 'TIMEOUT'> => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await Promise.race([
+              reader.read(),
+              new Promise<'TIMEOUT'>(resolve => {
+                timer = setTimeout(() => resolve('TIMEOUT'), ms);
+              }),
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        };
+
+        const callUpstream = async (targetModel: string, signal: AbortSignal) =>
           fetch('https://openrouter.ai/api/v1/chat/completions', {
             method: 'POST',
             headers: {
@@ -314,17 +341,57 @@ export default async function handler(req: Request): Promise<Response> {
               messages,
               stream: true,
               temperature: typeof body.temperature === 'number' ? body.temperature : 0.6,
+              max_tokens: 8192,
+              reasoning: {
+                effort: reasoningEffort,
+                max_tokens: reasoningMaxTokens,
+              },
             }),
-            signal: req.signal,
+            signal,
           });
 
         const runStreamPass = async (
           targetModel: string
-        ): Promise<{ ok: boolean; emittedAny: boolean; error?: string; evalCount: number }> => {
-          const upstream = await callUpstream(targetModel);
+        ): Promise<{ ok: boolean; emittedAny: boolean; emittedContent: boolean; error?: string; evalCount: number }> => {
+          const passAbort = new AbortController();
+          const onClientAbort = () => passAbort.abort();
+          req.signal.addEventListener('abort', onClientAbort, { once: true });
+
+          const connectTimer = setTimeout(() => passAbort.abort(), FIRST_TOKEN_TIMEOUT_MS);
+          let upstream: Response;
+          try {
+            upstream = await callUpstream(targetModel, passAbort.signal);
+          } catch (err) {
+            clearTimeout(connectTimer);
+            req.signal.removeEventListener('abort', onClientAbort);
+            if (req.signal.aborted) {
+              return { ok: false, emittedAny: false, emittedContent: false, error: 'Request cancelled', evalCount: 0 };
+            }
+            const timedOut = (err as Error)?.name === 'AbortError';
+            return {
+              ok: false,
+              emittedAny: false,
+              emittedContent: false,
+              error: timedOut
+                ? `${targetModel} timed out waiting to respond`
+                : err instanceof Error
+                  ? err.message
+                  : 'Upstream request failed',
+              evalCount: 0,
+            };
+          }
+          clearTimeout(connectTimer);
+
           if (!upstream.ok || !upstream.body) {
+            req.signal.removeEventListener('abort', onClientAbort);
             const errText = await upstream.text().catch(() => `HTTP ${upstream.status}`);
-            return { ok: false, emittedAny: false, error: extractError(errText, upstream.status), evalCount: 0 };
+            return {
+              ok: false,
+              emittedAny: false,
+              emittedContent: false,
+              error: extractError(errText, upstream.status),
+              evalCount: 0,
+            };
           }
 
           const reader = upstream.body.getReader();
@@ -333,6 +400,10 @@ export default async function handler(req: Request): Promise<Response> {
           let inThink = false;
           let evalCount = 0;
           let emittedAny = false;
+          let emittedContent = false;
+          let reasoningChars = 0;
+          const passStartedAt = Date.now();
+          let lastRealTokenAt = passStartedAt;
 
           const emitContent = (rawDelta: string) => {
             let rest = rawDelta;
@@ -341,6 +412,8 @@ export default async function handler(req: Request): Promise<Response> {
                 const openIdx = rest.indexOf('<think>');
                 if (openIdx === -1) {
                   emittedAny = true;
+                  emittedContent = true;
+                  lastRealTokenAt = Date.now();
                   send('token', { delta: rest });
                   evalCount += Math.max(1, Math.round(rest.length / 4));
                   return;
@@ -348,6 +421,8 @@ export default async function handler(req: Request): Promise<Response> {
                 if (openIdx > 0) {
                   const pre = rest.slice(0, openIdx);
                   emittedAny = true;
+                  emittedContent = true;
+                  lastRealTokenAt = Date.now();
                   send('token', { delta: pre });
                   evalCount += Math.max(1, Math.round(pre.length / 4));
                 }
@@ -357,11 +432,15 @@ export default async function handler(req: Request): Promise<Response> {
                 const closeIdx = rest.indexOf('</think>');
                 if (closeIdx === -1) {
                   emittedAny = true;
+                  lastRealTokenAt = Date.now();
+                  reasoningChars += rest.length;
                   send('thinking', { delta: rest });
                   return;
                 }
                 if (closeIdx > 0) {
                   emittedAny = true;
+                  lastRealTokenAt = Date.now();
+                  reasoningChars += closeIdx;
                   send('thinking', { delta: rest.slice(0, closeIdx) });
                 }
                 inThink = false;
@@ -370,54 +449,124 @@ export default async function handler(req: Request): Promise<Response> {
             }
           };
 
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            let nl: number;
-            while ((nl = buffer.indexOf('\n')) !== -1) {
-              const line = buffer.slice(0, nl).trim();
-              buffer = buffer.slice(nl + 1);
-              if (!line || line.startsWith(':') || !line.startsWith('data:')) continue;
-              const payloadStr = line.slice(5).trim();
-              if (payloadStr === '[DONE]') continue;
-              try {
-                const chunk = JSON.parse(payloadStr) as {
-                  choices?: Array<{
-                    delta?: { content?: string; reasoning?: string; reasoning_content?: string };
-                  }>;
-                  usage?: { completion_tokens?: number; prompt_tokens?: number };
-                  error?: { message?: string; metadata?: { raw?: string } };
+          try {
+            while (true) {
+              const deadlineMs = emittedAny ? CHUNK_STALL_TIMEOUT_MS : FIRST_TOKEN_TIMEOUT_MS;
+              const elapsedSinceReal = Date.now() - lastRealTokenAt;
+              const remainingMs = Math.max(1000, deadlineMs - elapsedSinceReal);
+              const readRes = await readWithTimeout(reader, remainingMs);
+              if (readRes === 'TIMEOUT') {
+                passAbort.abort();
+                try {
+                  await reader.cancel();
+                } catch {
+                  /* ignore */
+                }
+                return {
+                  ok: false,
+                  emittedAny,
+                  emittedContent,
+                  error: emittedAny
+                    ? 'Model stopped responding mid-stream. Please try again.'
+                    : `${targetModel} took too long to start responding`,
+                  evalCount,
                 };
-                if (chunk.error?.message) {
-                  try {
-                    await reader.cancel();
-                  } catch {
-                    /* ignore */
+              }
+              const { value, done } = readRes;
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              let nl: number;
+              while ((nl = buffer.indexOf('\n')) !== -1) {
+                const line = buffer.slice(0, nl).trim();
+                buffer = buffer.slice(nl + 1);
+                if (!line || line.startsWith(':') || !line.startsWith('data:')) continue;
+                const payloadStr = line.slice(5).trim();
+                if (payloadStr === '[DONE]') continue;
+                try {
+                  const chunk = JSON.parse(payloadStr) as {
+                    choices?: Array<{
+                      delta?: { content?: string; reasoning?: string; reasoning_content?: string };
+                    }>;
+                    usage?: { completion_tokens?: number; prompt_tokens?: number };
+                    error?: { message?: string; metadata?: { raw?: string } };
+                  };
+                  if (chunk.error?.message) {
+                    try {
+                      await reader.cancel();
+                    } catch {
+                      /* ignore */
+                    }
+                    const detail = chunk.error.metadata?.raw;
+                    const errMsg =
+                      detail && detail !== chunk.error.message
+                        ? `${chunk.error.message}: ${detail.slice(0, 180)}`
+                        : chunk.error.message;
+                    return { ok: false, emittedAny, emittedContent, error: errMsg, evalCount };
                   }
-                  const detail = chunk.error.metadata?.raw;
-                  const errMsg =
-                    detail && detail !== chunk.error.message
-                      ? `${chunk.error.message}: ${detail.slice(0, 180)}`
-                      : chunk.error.message;
-                  return { ok: false, emittedAny, error: errMsg, evalCount };
+                  const delta = chunk.choices?.[0]?.delta;
+                  const reasoning = delta?.reasoning || delta?.reasoning_content || '';
+                  if (reasoning) {
+                    emittedAny = true;
+                    lastRealTokenAt = Date.now();
+                    reasoningChars += reasoning.length;
+                    send('thinking', { delta: reasoning });
+                  }
+                  if (delta?.content) emitContent(delta.content);
+                  if (chunk.usage?.completion_tokens) {
+                    evalCount = chunk.usage.completion_tokens;
+                  }
+                } catch {
+                  /* ignore partial JSON */
                 }
-                const delta = chunk.choices?.[0]?.delta;
-                const reasoning = delta?.reasoning || delta?.reasoning_content || '';
-                if (reasoning) {
-                  emittedAny = true;
-                  send('thinking', { delta: reasoning });
+              }
+
+              // Guard against infinite reasoning loops or endless ': OPENROUTER PROCESSING' keepalives
+              const now = Date.now();
+              if (!emittedAny && now - passStartedAt >= FIRST_TOKEN_TIMEOUT_MS) {
+                passAbort.abort();
+                try {
+                  await reader.cancel();
+                } catch {
+                  /* ignore */
                 }
-                if (delta?.content) emitContent(delta.content);
-                if (chunk.usage?.completion_tokens) {
-                  evalCount = chunk.usage.completion_tokens;
+                return {
+                  ok: false,
+                  emittedAny: false,
+                  emittedContent: false,
+                  error: `${targetModel} queued too long without responding`,
+                  evalCount,
+                };
+              }
+              if (!emittedContent && reasoningChars >= MAX_REASONING_CHARS) {
+                passAbort.abort();
+                try {
+                  await reader.cancel();
+                } catch {
+                  /* ignore */
                 }
-              } catch {
-                /* ignore partial JSON */
+                return {
+                  ok: false,
+                  emittedAny,
+                  emittedContent: false,
+                  error: 'Model got stuck in an extended thinking loop. Try switching effort to Medium/Low or click Try again.',
+                  evalCount,
+                };
               }
             }
+          } finally {
+            req.signal.removeEventListener('abort', onClientAbort);
           }
-          return { ok: true, emittedAny, evalCount };
+
+          if (!emittedContent && !emittedAny) {
+            return {
+              ok: false,
+              emittedAny: false,
+              emittedContent: false,
+              error: `${targetModel} returned an empty stream`,
+              evalCount,
+            };
+          }
+          return { ok: true, emittedAny, emittedContent, evalCount };
         };
 
         // Build retry cascade for free models; when images are attached, prioritize Vision-capable free models!
@@ -440,15 +589,16 @@ export default async function handler(req: Request): Promise<Response> {
             ? Array.from(new Set([rawModel, ...textFallbacks]))
             : [rawModel];
 
-        let result: { ok: boolean; emittedAny: boolean; error?: string; evalCount: number } = {
+        let result: { ok: boolean; emittedAny: boolean; emittedContent: boolean; error?: string; evalCount: number } = {
           ok: false,
           emittedAny: false,
+          emittedContent: false,
           error: 'Provider returned error',
           evalCount: 0,
         };
         for (const candidate of fallbackChain) {
           result = await runStreamPass(candidate);
-          if (result.ok || result.emittedAny) break;
+          if (result.ok || result.emittedContent) break;
         }
 
         if (!result.ok) {

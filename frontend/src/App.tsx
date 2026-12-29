@@ -1783,6 +1783,28 @@ export default function App() {
         });
       }
     } finally {
+      flushStreamBuffers();
+      // Safety net: guarantee no message is ever left stuck in streaming/thinking state after stream ends
+      setActiveConv(prev => {
+        if (!prev) return prev;
+        const target = prev.messages.find(m => m.id === realAsstId);
+        if (!target || !target.streaming) return prev;
+        return {
+          ...prev,
+          messages: prev.messages.map(m =>
+            m.id === realAsstId
+              ? {
+                  ...m,
+                  streaming: false,
+                  thinkingDone: true,
+                  error:
+                    m.error ||
+                    (!m.content ? 'Response ended unexpectedly. Click Try again.' : undefined),
+                }
+              : m
+          ),
+        };
+      });
       setBusy(false);
       abortRef.current = null;
       if (connected && !useEdgeProxy) {

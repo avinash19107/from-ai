@@ -407,6 +407,10 @@ async function consumeFromSse(response: Response, handlers: StreamHandlers): Pro
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let sawTerminal = false;
+  let sawContent = false;
+  let lastDataAt = Date.now();
+  const CLIENT_IDLE_TIMEOUT_MS = 90_000;
 
   const dispatch = (rawEvent: string) => {
     let eventName = 'message';
@@ -425,18 +429,50 @@ async function consumeFromSse(response: Response, handlers: StreamHandlers): Pro
     } catch {
       return;
     }
+    lastDataAt = Date.now();
     if (eventName === 'meta') handlers.onMeta?.(payload as never);
     else if (eventName === 'compacted') handlers.onCompacted?.(payload as never);
     else if (eventName === 'thinking') handlers.onThinking?.(String(payload.delta || ''));
-    else if (eventName === 'token') handlers.onToken?.(String(payload.delta || ''));
-    else if (eventName === 'files_generated') handlers.onFilesGenerated?.(payload as never);
-    else if (eventName === 'refined') handlers.onRefined?.(payload as never);
-    else if (eventName === 'done') handlers.onDone?.(payload as never);
-    else if (eventName === 'error') handlers.onError?.(String(payload.error || 'Unknown stream error'));
+    else if (eventName === 'token') {
+      sawContent = true;
+      handlers.onToken?.(String(payload.delta || ''));
+    } else if (eventName === 'files_generated') handlers.onFilesGenerated?.(payload as never);
+    else if (eventName === 'refined') {
+      sawContent = true;
+      handlers.onRefined?.(payload as never);
+    } else if (eventName === 'done') {
+      sawTerminal = true;
+      handlers.onDone?.(payload as never);
+    } else if (eventName === 'error') {
+      sawTerminal = true;
+      handlers.onError?.(String(payload.error || 'Unknown stream error'));
+    }
   };
 
   while (true) {
-    const { value, done } = await reader.read();
+    const remaining = Math.max(1000, CLIENT_IDLE_TIMEOUT_MS - (Date.now() - lastDataAt));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const readRes = await Promise.race([
+      reader.read(),
+      new Promise<'TIMEOUT'>(resolve => {
+        timer = setTimeout(() => resolve('TIMEOUT'), remaining);
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+
+    if (readRes === 'TIMEOUT') {
+      try {
+        await reader.cancel();
+      } catch {
+        /* ignore */
+      }
+      sawTerminal = true;
+      handlers.onError?.('The model took too long to respond and timed out. Click Try again or switch models.');
+      return;
+    }
+
+    const { value, done } = readRes;
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let idx: number;
@@ -447,6 +483,15 @@ async function consumeFromSse(response: Response, handlers: StreamHandlers): Pro
     }
   }
   if (buffer.trim()) dispatch(buffer.replace(/\r/g, ''));
+
+  // Never leave UI stuck in "Thinking..." if upstream/Vercel closed the stream silently without done/error
+  if (!sawTerminal) {
+    if (sawContent) {
+      handlers.onDone?.({ assistant_message_id: '', metrics: {} });
+    } else {
+      handlers.onError?.('Connection closed before the model finished responding. Click Try again.');
+    }
+  }
 }
 
 export async function streamChat(
