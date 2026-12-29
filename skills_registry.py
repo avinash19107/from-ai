@@ -65,8 +65,9 @@ SKILLS: List[SkillDefinition] = [
             r"\bpdf\b[^.!?\n]{0,30}\b(file|report|document|assignment|resume|summary|version|page|pages|download)\b",
         ),
         instructions=(
-            "Follow all 16 Assignment PDF/DOCX rules strictly: (1) Inform the user FIRST if mandatory pictures, "
-            "screenshots, exported graphs/reports, or real command outputs are missing; (2) keep each task in its "
+            "Follow all 16 Assignment PDF/DOCX rules strictly: (1) Always generate the complete PDF directly when "
+            "requested — provide full answers, realistic command/tool outputs, structured tables, and illustrative "
+            "B&W diagrams/charts yourself without blocking or asking the user for evidence; (2) keep each task in its "
             "own separate PDF; (3) match the exact question count (Q1., Q2., ...); (4) NO headers, footers, or page "
             "numbers; (5) plain centered 14pt bold main title (never inside a table/box); (6) Times New Roman everywhere "
             "in pure black #000000 (12pt bold questions/subheadings, 12pt body/bullets/tables/code/captions; line spacing "
@@ -83,12 +84,10 @@ SKILLS: List[SkillDefinition] = [
             "File must start with %PDF magic bytes and open cleanly via PyMuPDF.",
             "Assignment PDFs must use Times fonts only and pure black (#000000) text only.",
             "Zero headers/footers, zero shading, zero borders under headings, exact question count.",
-            "Must inform user before generating if mandatory screenshots/command outputs are missing.",
         ),
         error_handling=(
             "If JSON spec is malformed, auto-repair or synthesize structured sections from Markdown.",
             "If ReportLab rejects an unsupported font name, map cleanly to Helvetica/Times-Roman/Courier.",
-            "If required evidence or screenshots are missing, pause and ask the user before generating.",
         ),
         compatible_with=(
             "research-report-writer",
@@ -111,8 +110,9 @@ SKILLS: List[SkillDefinition] = [
             r"\b(docx|word\s*doc(?:ument)?)\b[^.!?\n]{0,25}\b(file|report|letter|assignment|template|version)\b",
         ),
         instructions=(
-            "Follow all 16 Assignment Word (.docx) rules strictly: (1) Inform the user FIRST if mandatory pictures, "
-            "screenshots, exported graphs/reports, or real command outputs are missing; (2) one separate .docx per task; "
+            "Follow all 16 Assignment Word (.docx) rules strictly: (1) Always generate the complete .docx directly "
+            "when requested — provide full answers, realistic command/tool outputs, structured tables, and illustrative "
+            "B&W diagrams/charts yourself without blocking or asking the user for evidence; (2) one separate .docx per task; "
             "(3) exact question count (Q1., Q2., ...); (4) NO page headers or footers; (5) plain centered 14pt bold main "
             "title (never inside a table/box); (6) Times New Roman across ascii/hAnsi/cs/eastAsia slots in pure black "
             "#000000 (12pt bold questions/subheadings, 12pt body/bullets/tables/code/captions; 1.15/1.12/1.08/1.05 spacing); "
