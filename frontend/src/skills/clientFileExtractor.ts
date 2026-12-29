@@ -87,10 +87,58 @@ async function extractTextFromFile(file: File, ext: string): Promise<{ text: str
     const { default: JSZip } = await import('jszip');
     const zip = await JSZip.loadAsync(await file.arrayBuffer());
     const xml = (await zip.file('word/document.xml')?.async('string')) || '';
-    const text = stripXmlTags(xml);
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(xml, 'application/xml');
+    const body = doc.getElementsByTagNameNS('*', 'body')[0];
+
+    const outLines: string[] = [];
+    let tableCount = 0;
+
+    const getText = (el: Element): string => {
+      const ts = el.getElementsByTagNameNS('*', 't');
+      let s = '';
+      for (let i = 0; i < ts.length; i++) s += ts[i].textContent || '';
+      return s.replace(/\s+/g, ' ').trim();
+    };
+
+    const formatTable = (tblEl: Element): string => {
+      const trs = Array.from(tblEl.children).filter(c => c.localName === 'tr');
+      const rows: string[][] = [];
+      for (const tr of trs) {
+        const tcs = Array.from(tr.children).filter(c => c.localName === 'tc');
+        const cells = tcs.map(tc => getText(tc).replace(/\|/g, '\\|'));
+        if (cells.some(Boolean)) rows.push(cells);
+      }
+      if (!rows.length) return '';
+      const cols = Math.max(...rows.map(r => r.length));
+      const pad = (r: string[]) => [...r, ...Array(Math.max(0, cols - r.length)).fill('')];
+      const hdr = `| ${pad(rows[0]).join(' | ')} |`;
+      const sep = `| ${Array(cols).fill('---').join(' | ')} |`;
+      const bodyRows = rows.slice(1).map(r => `| ${pad(r).join(' | ')} |`);
+      return [hdr, sep, ...bodyRows].join('\n');
+    };
+
+    const walk = (parent: Element) => {
+      for (const child of Array.from(parent.children)) {
+        if (child.localName === 'p') {
+          const txt = getText(child);
+          if (txt) outLines.push(txt);
+        } else if (child.localName === 'tbl') {
+          tableCount += 1;
+          const md = formatTable(child);
+          if (md) outLines.push(`\n**Table ${tableCount}:**\n${md}\n`);
+        } else if (child.localName === 'sdt') {
+          const content = Array.from(child.children).find(c => c.localName === 'sdtContent');
+          if (content) walk(content);
+        }
+      }
+    };
+
+    if (body) walk(body);
+    const text = outLines.join('\n').trim() || stripXmlTags(xml);
     return {
       text: text || `[Word document: ${file.name}]`,
-      summaryLabel: 'Word document',
+      summaryLabel: tableCount ? `Word · ${tableCount} table${tableCount === 1 ? '' : 's'}` : 'Word document',
       kind: 'docx',
       warnings,
     };

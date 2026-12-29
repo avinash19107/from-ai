@@ -276,31 +276,82 @@ def _extract_docx(file_path: Path) -> Tuple[List[ExtractedSection], Dict[str, An
             sections.append(ExtractedSection(location=current_heading, content=body))
         current_lines = []
 
-    for child in doc.element.body.iterchildren():
-        if isinstance(child, CT_P):
-            p = Paragraph(child, doc)
-            text = p.text.strip()
-            if not text:
-                continue
-            style_name = (p.style.name if p.style else "") or ""
-            if style_name.lower().startswith("heading"):
-                flush()
-                level_match = re.search(r"(\d+)", style_name)
-                hashes = "#" * min(4, int(level_match.group(1))) if level_match else "##"
-                current_heading = text[:80]
-                current_lines.append(f"{hashes} {text}")
-            elif "list" in style_name.lower():
-                current_lines.append(f"- {text}")
-            else:
-                current_lines.append(text)
-        elif isinstance(child, CT_Tbl):
-            tbl = Table(child, doc)
-            table_count += 1
-            rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
-            md = _format_markdown_table(rows)
-            if md:
-                current_lines.append(f"\n**Table {table_count}:**\n{md}\n")
+    def _cell_full_text(cell) -> str:
+        """Extracts all paragraphs, nested tables, and text boxes inside a table cell."""
+        parts: List[str] = []
+        for p in cell.paragraphs:
+            t = p.text.strip()
+            if t:
+                parts.append(t)
+        for nested in cell.tables:
+            nested_rows = []
+            for nrow in nested.rows:
+                vals = [c.text.strip() for c in nrow.cells]
+                if any(vals):
+                    nested_rows.append(" | ".join(vals))
+            if nested_rows:
+                parts.append("; ".join(nested_rows))
+        return " ".join(parts).strip()
 
+    def _extract_textbox_lines(elem) -> List[str]:
+        """Extracts text from Word drawing/shape text boxes (<w:txbxContent>)."""
+        found: List[str] = []
+        for txbx in elem.iter():
+            if txbx.tag.endswith("}txbxContent"):
+                texts = [t.text for t in txbx.iter() if t.tag.endswith("}t") and t.text]
+                joined = "".join(texts).strip()
+                if joined:
+                    found.append(joined)
+        return found
+
+    def _walk_container(container) -> None:
+        nonlocal current_heading, table_count
+        for child in container.iterchildren():
+            tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+            if isinstance(child, CT_P):
+                p = Paragraph(child, doc)
+                text = p.text.strip()
+                if text:
+                    style_name = (p.style.name if p.style else "") or ""
+                    if style_name.lower().startswith("heading"):
+                        flush()
+                        level_match = re.search(r"(\d+)", style_name)
+                        hashes = "#" * min(4, int(level_match.group(1))) if level_match else "##"
+                        current_heading = text[:80]
+                        current_lines.append(f"{hashes} {text}")
+                    elif "list" in style_name.lower():
+                        current_lines.append(f"- {text}")
+                    else:
+                        current_lines.append(text)
+                for tb_line in _extract_textbox_lines(child):
+                    if tb_line and tb_line != text:
+                        current_lines.append(tb_line)
+            elif isinstance(child, CT_Tbl):
+                tbl = Table(child, doc)
+                table_count += 1
+                rows: List[List[str]] = []
+                for row in tbl.rows:
+                    # Deduplicate horizontally merged cells pointing to the same <w:tc> element
+                    seen_tc = set()
+                    row_vals: List[str] = []
+                    for cell in row.cells:
+                        tc_id = id(cell._tc)
+                        if tc_id in seen_tc:
+                            continue
+                        seen_tc.add(tc_id)
+                        row_vals.append(_cell_full_text(cell))
+                    if any(row_vals):
+                        rows.append(row_vals)
+                md = _format_markdown_table(rows)
+                if md:
+                    current_lines.append(f"\n**Table {table_count}:**\n{md}\n")
+            elif tag == "sdt":
+                # Word Content Controls (<w:sdt><w:sdtContent>...) often wrap headings or tables!
+                for sub in child.iterchildren():
+                    if sub.tag.endswith("}sdtContent"):
+                        _walk_container(sub)
+
+    _walk_container(doc.element.body)
     flush()
     meta["sections"] = len(sections)
     meta["tables"] = table_count
