@@ -27,6 +27,9 @@ export default defineConfig({
           if (id.includes('react-dom') || id.includes('/react/') || id.includes('scheduler')) {
             return 'react-vendor';
           }
+          if (id.includes('firebase') || id.includes('@firebase')) {
+            return 'firebase';
+          }
           if (id.includes('motion') || id.includes('framer-motion')) {
             return 'motion';
           }

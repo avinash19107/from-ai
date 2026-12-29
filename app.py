@@ -830,6 +830,7 @@ class ChatStreamRequest(BaseModel):
     context_ids: List[str] = Field(default_factory=list)
     document_ids: List[str] = Field(default_factory=list)
     attachments: List[AttachmentPayload] = Field(default_factory=list)
+    history: Optional[List[Dict[str, str]]] = None
     regenerate: bool = False
 
 
@@ -1354,7 +1355,14 @@ async def upload_conversation_files(
     with get_db() as conn:
         conv = conn.execute("SELECT id FROM conversations WHERE id = ?", (conv_id,)).fetchone()
         if not conv:
-            raise HTTPException(status_code=404, detail="Conversation not found")
+            now_init = utc_now()
+            conn.execute(
+                """
+                INSERT INTO conversations (id, title, model, preset_id, system_prompt, summary, summarized_until_rowid, created_at, updated_at)
+                VALUES (?, 'New Chat', ?, 'general', ?, '', 0, ?, ?)
+                """,
+                (conv_id, DEFAULT_MODEL, PRESET_MAP["general"]["system_prompt"], now_init, now_init),
+            )
 
     uploaded: List[Dict[str, Any]] = []
     errors: List[Dict[str, str]] = []
@@ -1737,12 +1745,50 @@ async def chat_stream(payload: ChatStreamRequest, request: Request) -> Streaming
             "SELECT * FROM conversations WHERE id = ?", (payload.conversation_id,)
         ).fetchone()
         if not conv:
-            raise HTTPException(status_code=404, detail="Conversation not found")
+            now_init = utc_now()
+            init_model = (payload.model or settings.get("default_model") or DEFAULT_MODEL).strip()
+            conn.execute(
+                """
+                INSERT INTO conversations (id, title, model, preset_id, system_prompt, summary, summarized_until_rowid, created_at, updated_at)
+                VALUES (?, 'New Chat', ?, 'general', ?, '', 0, ?, ?)
+                """,
+                (
+                    payload.conversation_id,
+                    init_model,
+                    PRESET_MAP["general"]["system_prompt"],
+                    now_init,
+                    now_init,
+                ),
+            )
+            conv = conn.execute(
+                "SELECT * FROM conversations WHERE id = ?", (payload.conversation_id,)
+            ).fetchone()
 
         all_msgs = conn.execute(
             "SELECT rowid AS _rowid, * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
             (payload.conversation_id,),
         ).fetchall()
+
+        # If client supplied Firebase chat history and Colab SQLite has fewer messages, seed prior turns so model has full context
+        if payload.history and len(all_msgs) < len(payload.history):
+            now_seed = utc_now()
+            existing_pairs = {(m["role"], m["content"]) for m in all_msgs}
+            for hm in payload.history[-24:]:
+                role = str(hm.get("role") or "")
+                content = str(hm.get("content") or "").strip()
+                if role in ("user", "assistant") and content and (role, content) not in existing_pairs:
+                    conn.execute(
+                        """
+                        INSERT INTO messages (id, conversation_id, role, content, thinking, metrics_json, rating, created_at)
+                        VALUES (?, ?, ?, ?, '', '{}', 0, ?)
+                        """,
+                        (str(uuid.uuid4()), payload.conversation_id, role, content, now_seed),
+                    )
+                    existing_pairs.add((role, content))
+            all_msgs = conn.execute(
+                "SELECT rowid AS _rowid, * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
+                (payload.conversation_id,),
+            ).fetchall()
 
         user_msg_id: Optional[str] = None
         new_title: Optional[str] = None

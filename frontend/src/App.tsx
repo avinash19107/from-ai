@@ -29,6 +29,18 @@ import PeekRating from './components/reactbits/PeekRating';
 import ThoughtLine from './components/reactbits/ThoughtLine';
 
 import { api, streamChat, streamOpenRouterEdge, type OpenRouterModelOption } from './api';
+import type { User as FirebaseUser } from 'firebase/auth';
+import {
+  createUserConversation,
+  deleteUserConversation,
+  loadUserConversation,
+  renameUserConversation,
+  saveUserConversation,
+  signInWithGoogle,
+  signOutGoogle,
+  subscribeAuth,
+  subscribeUserConversations,
+} from './firebase';
 import {
   fetchGitHubEndpoint,
   getApiBase,
@@ -271,6 +283,11 @@ function expandSlashCommand(text: string): string {
 }
 
 export default function App() {
+  const [user, setUser] = useState<FirebaseUser | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [authBusy, setAuthBusy] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string>('');
+
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [conversations, setConversations] = useState<ConversationSummary[]>(() => loadCachedConversations());
   const [activeConv, setActiveConv] = useState<ConversationDetail | null>(null);
@@ -362,6 +379,71 @@ export default function App() {
     }
   }, []);
 
+  // Firebase Google Auth state subscription
+  useEffect(() => {
+    const unsub = subscribeAuth(u => {
+      setUser(u);
+      setAuthReady(true);
+      if (!u) {
+        convCacheRef.current.clear();
+        setConversations([]);
+        setActiveConv(null);
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Real-time private Firestore conversations sync (<5ms from IndexedDB offline cache, live across laptop & phone!)
+  useEffect(() => {
+    if (!user) return;
+    const uid = user.uid;
+    const unsub = subscribeUserConversations(uid, items => {
+      setConversations(items);
+      try {
+        sessionStorage.setItem(CONV_CACHE_KEY, JSON.stringify(items.slice(0, 40)));
+      } catch {
+        /* ignore */
+      }
+      if (items.length > 0) {
+        setActiveConv(curr => {
+          if (curr) return curr;
+          const first = items[0];
+          loadUserConversation(uid, first.id, first)
+            .then(detail => {
+              if (detail) {
+                convCacheRef.current.set(first.id, detail);
+                setActiveConv(latest => latest || detail);
+              }
+            })
+            .catch(() => {});
+          return curr;
+        });
+      }
+    });
+    return unsub;
+  }, [user]);
+
+  const handleGoogleSignIn = async () => {
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Sign-in cancelled or failed');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (busy) return;
+    try {
+      await signOutGoogle();
+    } catch {
+      /* ignore */
+    }
+  };
+
   // Preload MarkdownView chunk silently during idle & load unlocked OpenRouter models (24/7)
   useEffect(() => {
     const id = window.setTimeout(() => {
@@ -379,20 +461,13 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, []);
 
-  // Default unlocked users to an OpenRouter model so friends can chat immediately with zero lock screen
+  // Default unlocked users to an OpenRouter model so visitors can chat immediately with zero lock screen
   const cloudOnlyMode = !connected && openRouterViaEdge && openRouterModels.length > 0;
   useEffect(() => {
     if (openRouterModels.length > 0 && !colabUnlocked && !isOpenRouterModel(selectedModel)) {
       setSelectedModel(openRouterModels[0].id);
     }
-    if (cloudOnlyMode) {
-      const localConvs = loadLocalCloudConvs();
-      if (localConvs.length > 0) {
-        setConversations(prev => (prev.length > 0 ? prev : localConvs.map(toSummary)));
-        localConvs.forEach(c => convCacheRef.current.set(c.id, c));
-      }
-    }
-  }, [cloudOnlyMode, colabUnlocked, openRouterModels, selectedModel]);
+  }, [colabUnlocked, openRouterModels, selectedModel]);
 
   const handleModelSelect = useCallback(
     (key: string): boolean => {
@@ -448,43 +523,11 @@ export default function App() {
     }
   };
 
-  const loadConversations = useCallback(async () => {
-    const res = await api.listConversations();
-    setConversations(res.conversations);
-    try {
-      sessionStorage.setItem(CONV_CACHE_KEY, JSON.stringify(res.conversations.slice(0, 40)));
-    } catch {
-      /* ignore */
-    }
-    return res.conversations;
-  }, []);
-
   const bootstrapFromBackend = useCallback(async () => {
     try {
-      const [settingsRes, convRes] = await Promise.all([
-        api.getSettings(),
-        api.listConversations(),
-      ]);
+      // Conversations now live in fast per-user Firebase Firestore; backend only syncs settings & memories
+      const settingsRes = await api.getSettings();
       setSettings(settingsRes.settings);
-      setSelectedModel(prev => prev || settingsRes.settings.default_model || DEFAULT_SETTINGS.default_model);
-      setConversations(convRes.conversations);
-      try {
-        sessionStorage.setItem(CONV_CACHE_KEY, JSON.stringify(convRes.conversations.slice(0, 40)));
-      } catch {
-        /* ignore */
-      }
-      if (convRes.conversations.length > 0) {
-        setActiveConv(curr => {
-          if (curr) return curr;
-          const firstId = convRes.conversations[0].id;
-          api.getConversation(firstId).then(detail => {
-            convCacheRef.current.set(firstId, detail.conversation);
-            setActiveConv(latest => latest || detail.conversation);
-          }).catch(() => {});
-          return curr;
-        });
-      }
-      // Load long-term memories lazily in background (non-blocking)
       api.listMemories().then(memRes => setMemories(memRes.memories)).catch(() => {});
     } catch (err) {
       console.error('Bootstrap failed:', err);
@@ -688,61 +731,50 @@ export default function App() {
     pinnedToBottomRef.current = distance < 120;
   };
 
-  const prefetchConversation = useCallback((id: string) => {
-    if (id.startsWith('local-') || convCacheRef.current.has(id) || prefetchingIdsRef.current.has(id)) return;
-    prefetchingIdsRef.current.add(id);
-    api
-      .getConversation(id)
-      .then(detail => {
-        convCacheRef.current.set(id, detail.conversation);
-      })
-      .catch(() => {})
-      .finally(() => {
-        prefetchingIdsRef.current.delete(id);
-      });
-  }, []);
+  const prefetchConversation = useCallback(
+    (id: string) => {
+      if (!user || convCacheRef.current.has(id) || prefetchingIdsRef.current.has(id)) return;
+      prefetchingIdsRef.current.add(id);
+      const summary = conversations.find(c => c.id === id);
+      loadUserConversation(user.uid, id, summary)
+        .then(detail => {
+          if (detail) convCacheRef.current.set(id, detail);
+        })
+        .catch(() => {})
+        .finally(() => {
+          prefetchingIdsRef.current.delete(id);
+        });
+    },
+    [conversations, user]
+  );
 
   const selectConversation = async (id: string) => {
-    if (busy || activeConv?.id === id) return;
+    if (busy || activeConv?.id === id || !user) return;
     const reqId = ++selectReqIdRef.current;
     pinnedToBottomRef.current = true;
-
-    if (id.startsWith('local-')) {
-      const local = convCacheRef.current.get(id) || loadLocalCloudConvs().find(c => c.id === id);
-      if (local) {
-        setActiveConv(local);
-        if (isOpenRouterModel(local.model) || colabUnlocked) {
-          setSelectedModel(local.model || openRouterModels[0]?.id || settings.default_model);
-        }
-      }
-      return;
-    }
 
     const cached = convCacheRef.current.get(id);
     if (cached) {
       setActiveConv(cached);
-      setSelectedModel(cached.model || settings.default_model);
+      if (isOpenRouterModel(cached.model) || colabUnlocked) {
+        setSelectedModel(cached.model || settings.default_model);
+      }
       setSwitchingConvId(null);
-      // Silently revalidate in background so edits/updates stay fresh
-      api
-        .getConversation(id)
-        .then(detail => {
-          convCacheRef.current.set(id, detail.conversation);
-          if (selectReqIdRef.current === reqId) {
-            setActiveConv(curr => (curr?.id === id ? detail.conversation : curr));
-          }
-        })
-        .catch(() => {});
       return;
     }
 
     setSwitchingConvId(id);
     try {
-      const detail = await api.getConversation(id);
-      convCacheRef.current.set(id, detail.conversation);
-      if (selectReqIdRef.current === reqId) {
-        setActiveConv(detail.conversation);
-        setSelectedModel(detail.conversation.model || settings.default_model);
+      const summary = conversations.find(c => c.id === id);
+      const detail = await loadUserConversation(user.uid, id, summary);
+      if (detail) {
+        convCacheRef.current.set(id, detail);
+        if (selectReqIdRef.current === reqId) {
+          setActiveConv(detail);
+          if (isOpenRouterModel(detail.model) || colabUnlocked) {
+            setSelectedModel(detail.model || settings.default_model);
+          }
+        }
       }
     } finally {
       if (selectReqIdRef.current === reqId) {
@@ -752,61 +784,47 @@ export default function App() {
   };
 
   const createNewChat = async (presetId = 'general') => {
-    if (busy) return null;
-    if (!connected && openRouterViaEdge) {
-      const nowIso = new Date().toISOString();
-      const modelId = isOpenRouterModel(selectedModel)
-        ? selectedModel
-        : openRouterModels[0]?.id || 'or:openrouter/free';
-      const localConv: ConversationDetail = {
-        id: `local-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
-        title: 'New Chat',
-        model: modelId,
-        preset_id: presetId,
-        system_prompt:
-          'You are FROM, a helpful, clear, and concise AI assistant. Format responses cleanly using Markdown and include runnable code examples when helpful.',
-        created_at: nowIso,
-        updated_at: nowIso,
-        messages: [],
-        documents: [],
-      };
-      const existing = loadLocalCloudConvs();
-      const nextAll = [localConv, ...existing];
-      saveLocalCloudConvs(nextAll);
-      convCacheRef.current.set(localConv.id, localConv);
-      setActiveConv(localConv);
-      setConversations(nextAll.map(toSummary));
-      return localConv;
-    }
-    const res = await api.createConversation({
+    if (busy || !user) return null;
+    const nowIso = new Date().toISOString();
+    const modelId =
+      colabUnlocked || isOpenRouterModel(selectedModel)
+        ? selectedModel || settings.default_model
+        : openRouterModels[0]?.id || settings.default_model;
+    const newConv: ConversationDetail = {
+      id: crypto.randomUUID ? crypto.randomUUID() : `chat-${Date.now()}`,
       title: 'New Chat',
-      model: selectedModel || settings.default_model,
+      model: modelId,
       preset_id: presetId,
-    });
-    setActiveConv(res.conversation);
-    await loadConversations();
-    return res.conversation;
+      system_prompt:
+        'You are FROM, a helpful, clear, and concise AI assistant. Format responses cleanly using Markdown and include runnable code examples when helpful.',
+      summary: '',
+      summarized_until_rowid: 0,
+      created_at: nowIso,
+      updated_at: nowIso,
+      messages: [],
+      documents: [],
+    };
+    convCacheRef.current.set(newConv.id, newConv);
+    setActiveConv(newConv);
+    setConversations(prev => [toSummary(newConv), ...prev.filter(c => c.id !== newConv.id)]);
+    createUserConversation(user.uid, newConv).catch(err => console.error('Firestore create failed:', err));
+    return newConv;
   };
 
   const handleDeleteActive = async () => {
-    if (!activeConv || busy) return;
+    if (!activeConv || busy || !user) return;
     const deletedId = activeConv.id;
     convCacheRef.current.delete(deletedId);
-    if (deletedId.startsWith('local-')) {
-      const remaining = loadLocalCloudConvs().filter(c => c.id !== deletedId);
-      saveLocalCloudConvs(remaining);
-      setConversations(remaining.map(toSummary));
-      setActiveConv(remaining[0] || null);
-      showToast('Conversation deleted');
-      return;
-    }
-    await api.deleteConversation(deletedId);
-    const remaining = await loadConversations();
+    const remaining = conversations.filter(c => c.id !== deletedId);
+    setConversations(remaining);
+    setActiveConv(null);
+    deleteUserConversation(user.uid, deletedId).catch(() => {});
     if (remaining.length > 0) {
-      const next = await api.getConversation(remaining[0].id);
-      setActiveConv(next.conversation);
-    } else {
-      setActiveConv(null);
+      const next = await loadUserConversation(user.uid, remaining[0].id, remaining[0]);
+      if (next) {
+        convCacheRef.current.set(next.id, next);
+        setActiveConv(next);
+      }
     }
     showToast('Conversation deleted');
   };
@@ -814,21 +832,14 @@ export default function App() {
   const handleRenameSubmit = async (id: string) => {
     const next = editingTitleValue.trim();
     setEditingTitleId(null);
-    if (!next) return;
-    if (id.startsWith('local-')) {
-      const updated = loadLocalCloudConvs().map(c => (c.id === id ? { ...c, title: next } : c));
-      saveLocalCloudConvs(updated);
-      const match = updated.find(c => c.id === id);
-      if (match) convCacheRef.current.set(id, match);
-      setConversations(updated.map(toSummary));
-      if (activeConv?.id === id) setActiveConv(prev => (prev ? { ...prev, title: next } : prev));
-      return;
-    }
-    await api.updateConversation(id, { title: next });
+    if (!next || !user) return;
+    setConversations(prev => prev.map(c => (c.id === id ? { ...c, title: next } : c)));
     if (activeConv?.id === id) {
       setActiveConv(prev => (prev ? { ...prev, title: next } : prev));
     }
-    await loadConversations();
+    const cached = convCacheRef.current.get(id);
+    if (cached) convCacheRef.current.set(id, { ...cached, title: next });
+    renameUserConversation(user.uid, id, next).catch(() => {});
   };
 
   const uploadFilesToConversation = useCallback(
@@ -1231,8 +1242,13 @@ export default function App() {
         if (!useEdgeProxy) setConnected(true);
         setActiveConv(prev => {
           if (!prev) return prev;
+          const autoTitle =
+            prev.title === 'New Chat' && displayUserContent
+              ? displayUserContent.trim().replace(/\s+/g, ' ').slice(0, 52)
+              : prev.title;
           const nextConv: ConversationDetail = {
             ...prev,
+            title: autoTitle,
             updated_at: new Date().toISOString(),
             messages: prev.messages.map(m =>
               m.id === realAsstId
@@ -1240,11 +1256,11 @@ export default function App() {
                 : m
             ),
           };
-          if (nextConv.id.startsWith('local-')) {
-            const others = loadLocalCloudConvs().filter(c => c.id !== nextConv.id);
-            const all = [nextConv, ...others];
-            saveLocalCloudConvs(all);
-            setConversations(all.map(toSummary));
+          convCacheRef.current.set(nextConv.id, nextConv);
+          if (user) {
+            saveUserConversation(user.uid, nextConv).catch(err =>
+              console.error('Firestore save failed:', err)
+            );
           }
           return nextConv;
         });
@@ -1291,6 +1307,11 @@ export default function App() {
           controller.signal
         );
       } else {
+        const priorForColab = (conv.messages || [])
+          .filter(m => !m.streaming && m.content)
+          .slice(0, regenerate && conv.messages.at(-1)?.role === 'assistant' ? -1 : undefined)
+          .slice(-20)
+          .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }));
         await streamChat(
           {
             conversation_id: conv.id,
@@ -1300,6 +1321,7 @@ export default function App() {
             context_ids: [],
             document_ids: stagedDocIds,
             attachments: [],
+            history: priorForColab,
             regenerate,
           },
           streamHandlers,
@@ -1340,8 +1362,7 @@ export default function App() {
     } finally {
       setBusy(false);
       abortRef.current = null;
-      if (!conv.id.startsWith('local-') && connected) {
-        loadConversations().catch(() => {});
+      if (connected && !useEdgeProxy) {
         setTimeout(() => {
           api.listMemories().then(res => setMemories(res.memories)).catch(() => {});
         }, 3500);
@@ -1401,15 +1422,18 @@ export default function App() {
 
   const handleRateMessage = async (msgId: string, rating: number) => {
     if (msgId.startsWith('temp-')) return;
-    setActiveConv(prev =>
-      prev
-        ? { ...prev, messages: prev.messages.map(m => (m.id === msgId ? { ...m, rating } : m)) }
-        : prev
-    );
-    try {
-      await api.rateMessage(msgId, rating);
-    } catch {
-      /* ignore */
+    setActiveConv(prev => {
+      if (!prev) return prev;
+      const updated: ConversationDetail = {
+        ...prev,
+        messages: prev.messages.map(m => (m.id === msgId ? { ...m, rating } : m)),
+      };
+      convCacheRef.current.set(updated.id, updated);
+      if (user) saveUserConversation(user.uid, updated).catch(() => {});
+      return updated;
+    });
+    if (connected) {
+      api.rateMessage(msgId, rating).catch(() => {});
     }
   };
 
@@ -1532,6 +1556,48 @@ export default function App() {
     () => (activeConv?.documents || []).filter(d => !d.message_id),
     [activeConv?.documents]
   );
+
+  if (!authReady) {
+    return <div className="auth-gate" />;
+  }
+
+  if (!user) {
+    return (
+      <div className="auth-gate">
+        <div className="auth-card">
+          <h1 className="auth-brand">FROM</h1>
+          <p className="auth-sub">Sign in with Google to sync your private chats across devices.</p>
+          <button
+            type="button"
+            className="auth-google-btn"
+            disabled={authBusy}
+            onClick={handleGoogleSignIn}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="#4285F4"
+                d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.45a5.52 5.52 0 0 1-2.39 3.62v3h3.87c2.26-2.08 3.56-5.15 3.56-8.65z"
+              />
+              <path
+                fill="#34A853"
+                d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.87-3c-1.07.72-2.44 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.1A12 12 0 0 0 12 24z"
+              />
+              <path
+                fill="#FBBC05"
+                d="M5.28 14.29A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.56.38-2.29v-3.1H1.28A12 12 0 0 0 0 12c0 1.94.46 3.77 1.28 5.39l4-3.1z"
+              />
+              <path
+                fill="#EA4335"
+                d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.1c.95-2.84 3.6-4.95 6.72-4.95z"
+              />
+            </svg>
+            <span>{authBusy ? 'Signing in…' : 'Continue with Google'}</span>
+          </button>
+          {authError ? <p className="auth-error">{authError}</p> : null}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="studio-shell">
@@ -1657,6 +1723,28 @@ export default function App() {
               </HoldButton>
             </div>
           ) : null}
+
+          <div className="user-account-card">
+            {user.photoURL ? (
+              <img src={user.photoURL} alt="" className="user-avatar" referrerPolicy="no-referrer" />
+            ) : (
+              <span className="user-avatar user-avatar--fallback">
+                {(user.displayName || user.email || 'U')[0].toUpperCase()}
+              </span>
+            )}
+            <div className="user-account-meta">
+              <strong>{user.displayName || 'Account'}</strong>
+              <span>{user.email || ''}</span>
+            </div>
+            <button
+              type="button"
+              className="user-signout-btn"
+              onClick={handleSignOut}
+              title="Sign out"
+            >
+              Sign out
+            </button>
+          </div>
 
           <div className="colab-status-stack">
             <div className="colab-status-card" style={{ cursor: 'default' }}>

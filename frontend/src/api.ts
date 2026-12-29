@@ -370,6 +370,7 @@ export async function streamChat(
     context_ids?: string[];
     document_ids?: string[];
     attachments?: Array<Pick<UploadedFile, 'name' | 'content'>>;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
     regenerate?: boolean;
   },
   handlers: StreamHandlers,
