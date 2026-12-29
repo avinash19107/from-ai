@@ -56,10 +56,35 @@ export const db = dbInstance;
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export function subscribeAuth(cb: (user: User | null) => void): () => void {
-  // Finalize any pending Google redirect login cleanly
-  getRedirectResult(auth).catch(() => {});
-  return onAuthStateChanged(auth, cb);
+export function subscribeAuth(
+  cb: (user: User | null) => void,
+  onError?: (msg: string) => void
+): () => void {
+  let active = true;
+  let unsubAuth: (() => void) | null = null;
+
+  // Wait for any pending redirect result first so we never flash the sign-in screen mid-redirect
+  getRedirectResult(auth)
+    .then(res => {
+      if (active && res?.user) cb(res.user);
+    })
+    .catch(err => {
+      if (active && onError) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onError(msg);
+      }
+    })
+    .finally(() => {
+      if (!active) return;
+      unsubAuth = onAuthStateChanged(auth, user => {
+        if (active) cb(user);
+      });
+    });
+
+  return () => {
+    active = false;
+    unsubAuth?.();
+  };
 }
 
 export async function signInWithGoogle(): Promise<User | null> {
@@ -68,11 +93,20 @@ export async function signInWithGoogle(): Promise<User | null> {
     return result.user;
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code || '';
-    if (
-      code === 'auth/popup-blocked' ||
-      code === 'auth/cancelled-popup-request' ||
-      code === 'auth/operation-not-supported-in-this-environment'
-    ) {
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'Popup was blocked by your browser. Click the blocked-popup icon in the address bar to allow popups for this site, then try again.'
+      );
+    }
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(
+        `Add "${window.location.hostname}" to Firebase Authentication → Settings → Authorized domains.`
+      );
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Sign-in popup was closed. Please try again.');
+    }
+    if (code === 'auth/operation-not-supported-in-this-environment') {
       await signInWithRedirect(auth, googleProvider);
       return null;
     }

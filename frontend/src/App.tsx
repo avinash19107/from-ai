@@ -381,15 +381,18 @@ export default function App() {
 
   // Firebase Google Auth state subscription
   useEffect(() => {
-    const unsub = subscribeAuth(u => {
-      setUser(u);
-      setAuthReady(true);
-      if (!u) {
-        convCacheRef.current.clear();
-        setConversations([]);
-        setActiveConv(null);
-      }
-    });
+    const unsub = subscribeAuth(
+      u => {
+        setUser(u);
+        setAuthReady(true);
+        if (!u) {
+          convCacheRef.current.clear();
+          setConversations([]);
+          setActiveConv(null);
+        }
+      },
+      msg => setAuthError(msg)
+    );
     return unsub;
   }, []);
 
